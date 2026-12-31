@@ -73,3 +73,93 @@ def test_planar_seed_rejects_ambiguous_conic():
 def test_planar_seed_rejects_invalid_data(data):
     with pytest.raises(ValueError):
         initialize_planar(data)
+
+
+def test_joint_source_uncertainty_includes_array_motion_and_rejects_unobservable_sources():
+    from acoustic_self_calibration.stratified.identifiability import source_rms_uncertainty
+
+    # Synthetic linear measurements of two events with six source coordinates.
+    # A single receiver deformation contributes to the first coordinate as well.
+    mics = np.array([[-1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    direction = np.array([-1.0, 0.0, 1.0, 0.0, 0.0, 0.0]) / np.sqrt(2)
+    jacobian = np.zeros((7, 12))
+    jacobian[:6, 6:] = np.eye(6)
+    jacobian[0, :6] = 2 * direction
+    jacobian[6, :6] = direction
+
+    def estimate(jac, **options):
+        return source_rms_uncertainty(jac, mics, coordinate_tangent=direction[:, None], **options)
+
+    # Six unit variances plus four from receiver uncertainty, across two events.
+    np.testing.assert_allclose(estimate(jacobian), np.sqrt(5))
+    np.testing.assert_allclose(estimate(2 * jacobian), np.sqrt(5) / 2)
+    np.testing.assert_allclose(estimate(jacobian, reduced_chi_square=4), 2 * np.sqrt(5))
+    assert np.isinf(estimate(jacobian[:-1]))
+    jacobian[:, -1] = 0
+    assert np.isinf(estimate(jacobian))
+
+
+@pytest.mark.parametrize("span", [2.0, 4.0])
+def test_rapid_calls_with_uncertain_depth_remain_weak_despite_good_timing(span):
+    from acoustic_self_calibration.chirps import make_chirp_scene
+    from acoustic_self_calibration.measurements import reference_star_from_arrivals
+    from acoustic_self_calibration.stratified.solver import calibrate_planar_tdoa
+
+    scene = make_chirp_scene(
+        8,
+        seed=12,
+        event_count=40,
+        array_span_m=span,
+        source_distance_range_m=(1.0, 1.5 * span),
+        rapid=True,
+    )
+    arrivals = _ranges(scene.microphone_positions_m, scene.source_positions_at_events_m) / 343.0
+    arrivals += np.random.default_rng(1725).normal(scale=2e-6, size=arrivals.shape)
+    data = reference_star_from_arrivals(
+        arrivals - arrivals[:, :1],
+        np.full_like(arrivals, 2e-6),
+        receiver_event_times_s=scene.event_times_s,
+        reference_microphone=0,
+    )
+    result = calibrate_planar_tdoa(data, source_half_space_sign=1)
+    assert result.status == "weakly_identified"
+    assert result.validation is not None and result.validation.rms_s < 5e-6
+    assert result.source_representative_positions_m is not None
+    assert np.isfinite(result.source_representative_positions_m).all()
+    assert "full_array_source_noise_sensitive" in result.diagnostics.rejection_reasons
+    uncertainty = result.diagnostics.full_array_source_rms_std_m
+    assert uncertainty is not None and uncertainty > 0.1
+
+
+def test_source_uncertainty_is_invariant_to_receiver_frame_and_timing_reference():
+    from acoustic_self_calibration.measurements import reference_star_from_arrivals
+    from acoustic_self_calibration.stratified.identifiability import source_rms_uncertainty
+    from acoustic_self_calibration.stratified.refinement import _MeasurementObjective
+
+    rng = np.random.default_rng(413)
+    mics = rng.uniform(-1, 1, (10, 3))
+    mics[:, 2] = 0
+    points = rng.uniform([-1, -1, 1], [1, 1, 3], (24, 3))
+    times = _ranges(mics, points) / 343.0
+    scales = rng.uniform(1e-6, 3e-6, times.shape)
+
+    def estimate(receivers, sources, ref):
+        data = reference_star_from_arrivals(
+            times,
+            scales,
+            reference_microphone=ref,
+            receiver_event_times_s=np.arange(len(times)),
+        )
+        jac = _MeasurementObjective(data, 343.0).jacobian(
+            receivers, sources, np.arange(2 * len(receivers)), microphone_dimension=2
+        )
+        return source_rms_uncertainty(jac, receivers[:, :2])
+
+    baseline = estimate(mics, points, 0)
+    assert np.isfinite(baseline) and baseline > 0
+    transform = np.eye(3)
+    transform[:2, :2] = np.linalg.qr(rng.normal(size=(2, 2)))[0]
+    offset = np.array([3.0, 17.0, 0.0])
+    np.testing.assert_allclose(
+        estimate(mics @ transform + offset, points @ transform + offset, 7), baseline, rtol=1e-9
+    )

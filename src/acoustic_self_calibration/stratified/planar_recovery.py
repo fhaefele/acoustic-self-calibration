@@ -9,10 +9,10 @@ from scipy.optimize import least_squares
 
 from .arm_seed import initialize_arms
 from .grid_seed import initialize_grid
-from .identifiability import planar_quadratic_design
+from .identifiability import planar_quadratic_design, source_rms_uncertainty
 from .planar import localize_planar_source_from_tdoa
 from .planar_seed import initialize_planar
-from .refinement import refine_calibration
+from .refinement import _MeasurementObjective, refine_calibration
 from .robustness import covariance_whitener, huber_loss, summarize_independent_residuals
 from .solver import (
     PlanarCalibrationResult,
@@ -21,7 +21,7 @@ from .solver import (
     _assess_planar_noise_sensitivity,
     _split_events,
 )
-from .structured import refine_structured
+from .structured import refine_structured, structured_coordinates
 
 
 def _validation_columns(mics, incidence):
@@ -108,6 +108,40 @@ def _fit(scene, data, config, speed, max_nfev):
     if not info.accepted or info.reason == "accepted_at_budget":
         raise ValueError("planar fit did not converge")
     return fitted
+
+
+def _assess_sources(result, data, config, speed):
+    mics = result.microphone_positions_m
+    sources = result.source_representative_positions_m
+    tangent = None
+    if config is not None:
+        origin, basis, tangent, _, _ = structured_coordinates(mics, data.microphone_ids, config)
+        mics = (mics - origin) @ basis
+        sources = (sources - origin) @ basis
+    jac = _MeasurementObjective(data, speed).jacobian(
+        mics, sources, np.arange(2 * len(mics)), microphone_dimension=2
+    )
+    uncertainty = source_rms_uncertainty(
+        jac,
+        mics[:, :2],
+        coordinate_tangent=tangent,
+        reduced_chi_square=result.diagnostics.planar_reduced_chi_square,
+    )
+    # A good timing fit can still leave source depth poorly determined.
+    # Require predicted RMS uncertainty below the standard 10 cm target.
+    weak = not np.isfinite(uncertainty) or uncertainty >= 0.10
+    reasons = result.diagnostics.rejection_reasons
+    if weak:
+        reasons = (*reasons, "full_array_source_noise_sensitive")
+    return replace(
+        result,
+        status="weakly_identified" if weak else result.status,
+        diagnostics=replace(
+            result.diagnostics,
+            rejection_reasons=reasons,
+            full_array_source_rms_std_m=uncertainty if np.isfinite(uncertainty) else None,
+        ),
+    )
 
 
 def _recover(data, config, speed, max_nfev):
@@ -199,11 +233,11 @@ def _recover(data, config, speed, max_nfev):
         result.source_unsigned_heights_m > 1e-12
     ):
         raise ValueError("nonpositive source height")
-    return result
+    return _assess_sources(result, data, config, speed)
 
 
 def recover_planar(baseline, data, config, speed, *, source_half_space_sign=None, max_nfev=200):
-    """Keep the original scene unless a new candidate passes every check."""
+    """Require a validated geometry and retain uncertainty warnings on its sources."""
     if baseline.status not in {"failed", "weakly_identified"}:
         return baseline
     sources = baseline.source_representative_positions_m

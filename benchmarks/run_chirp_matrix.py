@@ -319,6 +319,7 @@ def run_case(case):
                 and calibration.validation is not None
             )
             row["full_array_seed"] = calibration.diagnostics.full_array_seed
+            row["full_array_source_rms_std_m"] = calibration.diagnostics.full_array_source_rms_std_m
             row["validation_event_ids"] = calibration.diagnostics.validation_event_ids
             row["validation_pairs"] = calibration.diagnostics.validation_pairs
             row["validation_rms_s"] = calibration.validation.rms_s

@@ -305,6 +305,7 @@ def calibration_result_to_dict(
             },
             "validation_unresolved_event_ids": list(diagnostics.validation_unresolved_event_ids),
             "full_array_seed": diagnostics.full_array_seed,
+            "full_array_source_rms_std_m": diagnostics.full_array_source_rms_std_m,
             "planar_validation_rms_s": (
                 calibration.validation.rms_s
                 if isinstance(calibration, PlanarCalibrationResult)

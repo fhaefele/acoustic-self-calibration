@@ -110,6 +110,58 @@ class GeometryNoiseSensitivity:
     noise_scale_inflation: float
 
 
+def _rigid_free_basis(centered: np.ndarray) -> np.ndarray:
+    """Orthonormal receiver displacements after least-squares rigid alignment."""
+    dimension = centered.shape[1]
+    columns = centered.size
+    gauge = np.zeros((columns, dimension + dimension * (dimension - 1) // 2))
+    for axis in range(dimension):
+        gauge[axis::dimension, axis] = 1.0
+    column = dimension
+    for axis_a in range(dimension):
+        for axis_b in range(axis_a + 1, dimension):
+            gauge[axis_a::dimension, column] = -centered[:, axis_b]
+            gauge[axis_b::dimension, column] = centered[:, axis_a]
+            column += 1
+    gauge_u, gauge_s, _ = np.linalg.svd(gauge, full_matrices=True)
+    gauge_rank = int(np.sum(gauge_s > 1e-12 * gauge_s[0]))
+    return gauge_u[:, gauge_rank:]
+
+
+def source_rms_uncertainty(
+    whitened_jacobian: np.ndarray,
+    microphone_positions_m: np.ndarray,
+    *,
+    coordinate_tangent: np.ndarray | None = None,
+    reduced_chi_square: float | None = None,
+) -> float:
+    """Estimate source-position RMS error in the receiver-aligned frame.
+
+    Linearize the joint fit under unit noise in whitened coordinates. The
+    source rows of its inverse map include propagation of receiver errors.
+    Their squared Frobenius norm is the trace of the source covariance.
+    Every event must have three source columns. Return infinity for an
+    unobservable direction rather than discarding it in a pseudoinverse.
+    """
+    microphones = np.asarray(microphone_positions_m, dtype=float)
+    columns = microphones.size
+    sources = whitened_jacobian[:, columns:]
+    if not sources.shape[1] or sources.shape[1] % 3:
+        raise ValueError("expected three source columns per event")
+    free = _rigid_free_basis(microphones - microphones.mean(axis=0))
+    if coordinate_tangent is not None:
+        # The construction frame may pin a junction or corner. Project its
+        # allowable motion into the same gauge as the microphone alignment.
+        free = free @ (free.T @ coordinate_tangent)
+    joint = np.column_stack((whitened_jacobian[:, :columns] @ free, sources))
+    _, singular, vt = np.linalg.svd(joint, full_matrices=False)
+    if len(singular) < joint.shape[1] or singular[-1] <= 1e-12 * singular[0]:
+        return float("inf")
+    source_response = vt[:, free.shape[1] :] / singular[:, None]
+    inflation = max(1.0, reduced_chi_square or 1.0)
+    return float(np.linalg.norm(source_response) * np.sqrt(inflation / (sources.shape[1] // 3)))
+
+
 def geometry_noise_sensitivity(
     whitened_jacobian: np.ndarray,
     microphone_positions_m: np.ndarray,
@@ -138,20 +190,9 @@ def geometry_noise_sensitivity(
         raise ValueError("geometry and jacobian must be finite")
     centered = microphones - np.mean(microphones, axis=0)
     radius = float(np.sqrt(np.mean(np.sum(centered**2, axis=1))))
-    dimension = microphones.shape[1]
-    gauge = np.zeros((columns, dimension + dimension * (dimension - 1) // 2))
-    for axis in range(dimension):
-        gauge[axis::dimension, axis] = 1.0
-    column = dimension
-    for axis_a in range(dimension):
-        for axis_b in range(axis_a + 1, dimension):
-            gauge[axis_a::dimension, column] = -centered[:, axis_b]
-            gauge[axis_b::dimension, column] = centered[:, axis_a]
-            column += 1
-    gauge_u, gauge_s, _ = np.linalg.svd(gauge, full_matrices=True)
-    gauge_rank = int(np.sum(gauge_s > 1e-12 * gauge_s[0]))
+    free = _rigid_free_basis(centered)
     if coordinate_tangent is None:
-        tangent = gauge_u[:, gauge_rank:]
+        tangent = free
     else:
         tangent_u, tangent_s, _ = np.linalg.svd(coordinate_tangent, full_matrices=False)
         tangent_rank = int(np.sum(tangent_s > 1e-10 * tangent_s[0]))

@@ -79,6 +79,7 @@ class StratifiedCalibrationDiagnostics:
     spatial_parameter_count: int | None = None
     spatial_relative_std_limit: float | None = None
     full_array_seed: str | None = None
+    full_array_source_rms_std_m: float | None = None
     validation_event_ids: tuple[int, ...] = ()
     validation_pairs: tuple[tuple[int, int], ...] = ()
 
