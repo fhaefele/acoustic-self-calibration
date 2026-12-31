@@ -223,396 +223,6 @@ def _accept_refinement(
     return np.isfinite(final) and final <= initial - required
 
 
-def _refine_3d(
-    calibration: StratifiedCalibrationResult,
-    measurements: EventTDOAMeasurements,
-    *,
-    speed_of_sound: float,
-    mode: RefinementKind,
-    max_nfev: int,
-    improvement_tolerance: float,
-) -> tuple[StratifiedCalibrationResult, RefinementDiagnostics]:
-    if calibration.microphone_positions_m is None or calibration.source_positions_m is None:
-        return calibration, _diagnostics(
-            mode=mode,
-            attempted=False,
-            accepted=False,
-            initial_residual=None,
-            final_residual=None,
-            initial_rms=None,
-            final_rms=None,
-            nfev=0,
-            termination="not_started",
-            reason="geometry_unavailable",
-            max_nfev=max_nfev,
-            improvement_tolerance=improvement_tolerance,
-        )
-    microphones = np.asarray(calibration.microphone_positions_m, dtype=float)
-    sources = np.asarray(calibration.source_positions_m, dtype=float)
-    if not np.all(np.isfinite(microphones)):
-        return calibration, _diagnostics(
-            mode=mode,
-            attempted=False,
-            accepted=False,
-            initial_residual=None,
-            final_residual=None,
-            initial_rms=None,
-            final_rms=None,
-            nfev=0,
-            termination="not_started",
-            reason="partial_geometry",
-            max_nfev=max_nfev,
-            improvement_tolerance=improvement_tolerance,
-        )
-    # Events without a localized source stay unresolved: they are excluded
-    # from the objective and keep their NaN state after refinement.
-    event_mask = np.all(np.isfinite(sources), axis=1)
-    if not np.any(event_mask):
-        return calibration, _diagnostics(
-            mode=mode,
-            attempted=False,
-            accepted=False,
-            initial_residual=None,
-            final_residual=None,
-            initial_rms=None,
-            final_rms=None,
-            nfev=0,
-            termination="not_started",
-            reason="partial_geometry",
-            max_nfev=max_nfev,
-            improvement_tolerance=improvement_tolerance,
-        )
-
-    gauge = select_coordinate_gauge(microphones)
-    canonical_mics = (microphones - gauge.origin_m) @ gauge.basis
-    canonical_sources = (sources - gauge.origin_m) @ gauge.basis
-    fixed = np.zeros_like(canonical_mics, dtype=bool)
-    fixed[gauge.origin_index, :] = True
-    fixed[gauge.x_axis_index, 1:] = True
-    fixed[gauge.plane_index, 2] = True
-    free_microphone_indices = np.flatnonzero(~fixed.reshape(-1))
-    source_offset = len(free_microphone_indices)
-
-    initial_sources = np.where(event_mask[:, None], canonical_sources, 0.0)
-    initial_vector = np.concatenate(
-        [
-            canonical_mics.reshape(-1)[free_microphone_indices],
-            initial_sources.reshape(-1),
-        ]
-    )
-
-    def unpack(vector: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        mics = np.array(canonical_mics, copy=True)
-        flat = mics.reshape(-1)
-        flat[free_microphone_indices] = vector[:source_offset]
-        refined_sources = vector[source_offset:].reshape(canonical_sources.shape)
-        return mics, refined_sources
-
-    objective = _MeasurementObjective(measurements, speed_of_sound, event_mask=event_mask)
-
-    def residual(vector: np.ndarray) -> np.ndarray:
-        return objective.residual(*unpack(vector))
-
-    def jacobian(vector: np.ndarray) -> np.ndarray:
-        return objective.jacobian(*unpack(vector), free_microphone_indices)
-
-    initial_residual = residual(initial_vector)
-    initial_rms = _raw_tdoa_rms(
-        canonical_mics,
-        canonical_sources,
-        measurements,
-        speed_of_sound,
-        event_mask=event_mask,
-    )
-    optimized = least_squares(
-        residual,
-        initial_vector,
-        jac=jacobian,
-        loss="linear" if mode == "wls" else "huber",
-        f_scale=1.5,
-        max_nfev=max_nfev,
-    )
-    refined_mics_c, refined_sources_c = unpack(optimized.x)
-    if not np.all(event_mask):
-        refined_sources_c = np.where(event_mask[:, None], refined_sources_c, np.nan)
-    final_residual = residual(optimized.x)
-    final_rms = _raw_tdoa_rms(
-        refined_mics_c,
-        refined_sources_c,
-        measurements,
-        speed_of_sound,
-        event_mask=event_mask,
-    )
-    accepted = _accept_refinement(
-        initial_residual,
-        final_residual,
-        mode=mode,
-        improvement_tolerance=improvement_tolerance,
-    )
-    diagnostics = _diagnostics(
-        mode=mode,
-        attempted=True,
-        accepted=accepted,
-        initial_residual=initial_residual,
-        final_residual=final_residual,
-        initial_rms=initial_rms,
-        final_rms=final_rms,
-        nfev=optimized.nfev,
-        termination=str(optimized.message),
-        reason=(
-            "accepted"
-            if accepted and optimized.success
-            else "accepted_at_budget"
-            if accepted
-            else "insufficient_improvement"
-        ),
-        max_nfev=max_nfev,
-        improvement_tolerance=improvement_tolerance,
-    )
-    if not accepted:
-        return calibration, diagnostics
-
-    refined_mics = _inverse_gauge(
-        refined_mics_c,
-        gauge.origin_m,
-        gauge.basis,
-    )
-    refined_sources = _inverse_gauge(
-        refined_sources_c,
-        gauge.origin_m,
-        gauge.basis,
-    )
-    refined_mics.setflags(write=False)
-    refined_sources.setflags(write=False)
-    return replace(
-        calibration,
-        microphone_positions_m=refined_mics,
-        source_positions_m=refined_sources,
-        tdoa_rms_s=final_rms,
-    ), diagnostics
-
-
-def _refine_planar(
-    calibration: PlanarCalibrationResult,
-    measurements: EventTDOAMeasurements,
-    *,
-    speed_of_sound: float,
-    mode: RefinementKind,
-    max_nfev: int,
-    improvement_tolerance: float,
-) -> tuple[PlanarCalibrationResult, RefinementDiagnostics]:
-    if (
-        calibration.microphone_positions_m is None
-        or calibration.source_representative_positions_m is None
-    ):
-        return calibration, _diagnostics(
-            mode=mode,
-            attempted=False,
-            accepted=False,
-            initial_residual=None,
-            final_residual=None,
-            initial_rms=None,
-            final_rms=None,
-            nfev=0,
-            termination="not_started",
-            reason="geometry_unavailable",
-            max_nfev=max_nfev,
-            improvement_tolerance=improvement_tolerance,
-        )
-    microphones = np.asarray(calibration.microphone_positions_m, dtype=float)
-    sources = np.asarray(calibration.source_representative_positions_m, dtype=float)
-    if not np.all(np.isfinite(microphones)):
-        return calibration, _diagnostics(
-            mode=mode,
-            attempted=False,
-            accepted=False,
-            initial_residual=None,
-            final_residual=None,
-            initial_rms=None,
-            final_rms=None,
-            nfev=0,
-            termination="not_started",
-            reason="partial_geometry",
-            max_nfev=max_nfev,
-            improvement_tolerance=improvement_tolerance,
-        )
-    # Events whose source could not be localized stay unresolved: they are
-    # excluded from the objective and keep their NaN state after refinement.
-    event_mask = np.all(np.isfinite(sources), axis=1)
-    if not np.any(event_mask):
-        return calibration, _diagnostics(
-            mode=mode,
-            attempted=False,
-            accepted=False,
-            initial_residual=None,
-            final_residual=None,
-            initial_rms=None,
-            final_rms=None,
-            nfev=0,
-            termination="not_started",
-            reason="partial_geometry",
-            max_nfev=max_nfev,
-            improvement_tolerance=improvement_tolerance,
-        )
-
-    gauge = select_coordinate_gauge(microphones)
-    if gauge.affine_rank != 2:
-        return calibration, _diagnostics(
-            mode=mode,
-            attempted=False,
-            accepted=False,
-            initial_residual=None,
-            final_residual=None,
-            initial_rms=None,
-            final_rms=None,
-            nfev=0,
-            termination="not_started",
-            reason="receiver_geometry_not_planar",
-            max_nfev=max_nfev,
-            improvement_tolerance=improvement_tolerance,
-        )
-    basis = np.array(gauge.basis, copy=True)
-    canonical_sources = (sources - gauge.origin_m) @ basis
-    if float(np.nanmedian(canonical_sources[:, 2])) < 0.0:
-        basis[:, 2] *= -1.0
-        canonical_sources = (sources - gauge.origin_m) @ basis
-    canonical_mics = (microphones - gauge.origin_m) @ basis
-    mic_xy = canonical_mics[:, :2]
-    source_states = np.column_stack(
-        [
-            canonical_sources[:, :2],
-            np.abs(canonical_sources[:, 2]),
-        ]
-    )
-    if not np.all(event_mask):
-        source_states = np.where(event_mask[:, None], source_states, 0.0)
-
-    fixed = np.zeros_like(mic_xy, dtype=bool)
-    fixed[gauge.origin_index, :] = True
-    fixed[gauge.x_axis_index, 1] = True
-    if calibration.angle_constraint is not None:
-        id_to_index = {
-            microphone_id: index for index, microphone_id in enumerate(calibration.microphone_ids)
-        }
-        for receiver_id in (
-            calibration.angle_constraint.center_receiver,
-            calibration.angle_constraint.arm_a_receiver,
-            calibration.angle_constraint.arm_b_receiver,
-        ):
-            fixed[id_to_index[receiver_id], :] = True
-
-    free_microphone_indices = np.flatnonzero(~fixed.reshape(-1))
-    source_offset = len(free_microphone_indices)
-    initial_vector = np.concatenate(
-        [
-            mic_xy.reshape(-1)[free_microphone_indices],
-            source_states.reshape(-1),
-        ]
-    )
-    lower = np.full_like(initial_vector, -np.inf)
-    upper = np.full_like(initial_vector, np.inf)
-    lower[source_offset + 2 :: 3] = 0.0
-
-    def unpack(vector: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        refined_xy = np.array(mic_xy, copy=True)
-        flat = refined_xy.reshape(-1)
-        flat[free_microphone_indices] = vector[:source_offset]
-        refined_sources = vector[source_offset:].reshape(source_states.shape)
-        refined_mics = np.column_stack([refined_xy, np.zeros(len(refined_xy))])
-        return refined_mics, refined_sources
-
-    objective = _MeasurementObjective(measurements, speed_of_sound, event_mask=event_mask)
-
-    def residual(vector: np.ndarray) -> np.ndarray:
-        return objective.residual(*unpack(vector))
-
-    def jacobian(vector: np.ndarray) -> np.ndarray:
-        return objective.jacobian(*unpack(vector), free_microphone_indices, microphone_dimension=2)
-
-    initial_residual = residual(initial_vector)
-    initial_mics_c, initial_sources_c = unpack(initial_vector)
-    initial_rms = _raw_tdoa_rms(
-        initial_mics_c,
-        initial_sources_c,
-        measurements,
-        speed_of_sound,
-        event_mask=event_mask,
-    )
-    optimized = least_squares(
-        residual,
-        initial_vector,
-        jac=jacobian,
-        bounds=(lower, upper),
-        loss="linear" if mode == "wls" else "huber",
-        f_scale=1.5,
-        max_nfev=max_nfev,
-    )
-    refined_mics_c, refined_sources_c = unpack(optimized.x)
-    if not np.all(event_mask):
-        refined_sources_c = np.where(event_mask[:, None], refined_sources_c, np.nan)
-    final_residual = residual(optimized.x)
-    final_rms = _raw_tdoa_rms(
-        refined_mics_c,
-        refined_sources_c,
-        measurements,
-        speed_of_sound,
-        event_mask=event_mask,
-    )
-    accepted = _accept_refinement(
-        initial_residual,
-        final_residual,
-        mode=mode,
-        improvement_tolerance=improvement_tolerance,
-    )
-    diagnostics = _diagnostics(
-        mode=mode,
-        attempted=True,
-        accepted=accepted,
-        initial_residual=initial_residual,
-        final_residual=final_residual,
-        initial_rms=initial_rms,
-        final_rms=final_rms,
-        nfev=optimized.nfev,
-        termination=str(optimized.message),
-        reason=(
-            "accepted"
-            if accepted and optimized.success
-            else "accepted_at_budget"
-            if accepted
-            else "insufficient_improvement"
-        ),
-        max_nfev=max_nfev,
-        improvement_tolerance=improvement_tolerance,
-    )
-    if not accepted:
-        return calibration, diagnostics
-
-    refined_mics = _inverse_gauge(
-        refined_mics_c,
-        gauge.origin_m,
-        basis,
-    )
-    refined_sources = _inverse_gauge(
-        refined_sources_c,
-        gauge.origin_m,
-        basis,
-    )
-    refined_mics.setflags(write=False)
-    refined_sources.setflags(write=False)
-    projected = np.array(refined_sources[:, :2], copy=True)
-    heights = np.abs(refined_sources[:, 2])
-    projected.setflags(write=False)
-    heights.setflags(write=False)
-    return replace(
-        calibration,
-        microphone_positions_m=refined_mics,
-        source_projected_positions_m=projected,
-        source_unsigned_heights_m=heights,
-        source_representative_positions_m=refined_sources,
-        tdoa_rms_s=final_rms,
-    ), diagnostics
-
-
 def polish_huber_then_wls(
     calibration: StratifiedCalibrationResult | PlanarCalibrationResult,
     measurements: EventTDOAMeasurements,
@@ -679,38 +289,172 @@ def refine_calibration(
         raise ValueError("max_nfev must be positive")
     if improvement_tolerance < 0.0:
         raise ValueError("improvement_tolerance must be non-negative")
-    if calibration.status != "solved":
+
+    def skip(reason: str):
         return calibration, _diagnostics(
             mode=mode,
             attempted=False,
             accepted=False,
             initial_residual=None,
             final_residual=None,
-            initial_rms=calibration.tdoa_rms_s,
-            final_rms=calibration.tdoa_rms_s,
+            initial_rms=calibration.tdoa_rms_s
+            if reason == "calibration_status_not_solved"
+            else None,
+            final_rms=calibration.tdoa_rms_s if reason == "calibration_status_not_solved" else None,
             nfev=0,
             termination="not_started",
-            reason="calibration_status_not_solved",
+            reason=reason,
             max_nfev=max_nfev,
             improvement_tolerance=improvement_tolerance,
         )
-    if isinstance(calibration, PlanarCalibrationResult):
-        return _refine_planar(
-            calibration,
-            measurements,
-            speed_of_sound=speed_of_sound,
-            mode=mode,
-            max_nfev=max_nfev,
-            improvement_tolerance=improvement_tolerance,
-        )
-    return _refine_3d(
-        calibration,
+
+    if calibration.status != "solved":
+        return skip("calibration_status_not_solved")
+    microphones = calibration.microphone_positions_m
+    sources = (
+        calibration.source_representative_positions_m
+        if isinstance(calibration, PlanarCalibrationResult)
+        else calibration.source_positions_m
+    )
+    if microphones is None or sources is None:
+        return skip("geometry_unavailable")
+    # Keep unresolved events out of the fit and restore their NaNs on output.
+    event_mask = np.isfinite(sources).all(axis=1)
+    if not np.all(np.isfinite(microphones)) or not np.any(event_mask):
+        return skip("partial_geometry")
+
+    dimension = 2 if isinstance(calibration, PlanarCalibrationResult) else 3
+    gauge = select_coordinate_gauge(microphones)
+    if dimension == 2 and gauge.affine_rank != 2:
+        return skip("receiver_geometry_not_planar")
+    origin = gauge.origin_m
+    basis = np.array(gauge.basis, copy=True)
+    canonical_mics = ((microphones - origin) @ basis)[:, :dimension]
+    fixed = np.zeros_like(canonical_mics, dtype=bool)
+    fixed[gauge.origin_index, :] = True
+    fixed[gauge.x_axis_index, 1:] = True
+    if isinstance(calibration, StratifiedCalibrationResult):
+        fixed[gauge.plane_index, 2] = True
+    elif calibration.angle_constraint is not None:
+        angle = calibration.angle_constraint
+        for receiver_id in (angle.center_receiver, angle.arm_a_receiver, angle.arm_b_receiver):
+            fixed[calibration.microphone_ids.index(receiver_id), :] = True
+
+    free = np.flatnonzero(~fixed.ravel())
+    source_offset = len(free)
+    canonical_sources = (sources - origin) @ basis
+    if dimension == 2:
+        if np.nanmedian(canonical_sources[:, 2]) < 0:
+            basis[:, 2] *= -1
+        canonical_sources[:, 2] = np.abs(canonical_sources[:, 2])
+    initial_sources = np.where(event_mask[:, None], canonical_sources, 0.0)
+    initial_vector = np.concatenate([canonical_mics.ravel()[free], initial_sources.ravel()])
+    lower = np.full_like(initial_vector, -np.inf)
+    if dimension == 2:
+        lower[source_offset + 2 :: 3] = 0.0
+
+    def unpack(vector: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        coords = canonical_mics.copy()
+        coords.flat[free] = vector[:source_offset]
+        mics = np.column_stack([coords, np.zeros(len(coords))]) if dimension == 2 else coords
+        return mics, vector[source_offset:].reshape(canonical_sources.shape)
+
+    objective = _MeasurementObjective(measurements, speed_of_sound, event_mask=event_mask)
+
+    def residual(vector: np.ndarray) -> np.ndarray:
+        return objective.residual(*unpack(vector))
+
+    def jacobian(vector: np.ndarray) -> np.ndarray:
+        return objective.jacobian(*unpack(vector), free, microphone_dimension=dimension)
+
+    initial_residual = residual(initial_vector)
+    initial_rms = _raw_tdoa_rms(
+        *unpack(initial_vector),
         measurements,
-        speed_of_sound=speed_of_sound,
+        speed_of_sound,
+        event_mask=event_mask,
+    )
+    optimized = least_squares(
+        residual,
+        initial_vector,
+        jac=jacobian,
+        bounds=(lower, np.inf),
+        loss="linear" if mode == "wls" else "huber",
+        f_scale=1.5,
+        max_nfev=max_nfev,
+    )
+    refined_mics_c, refined_sources_c = unpack(optimized.x)
+    if not np.all(event_mask):
+        refined_sources_c = np.where(event_mask[:, None], refined_sources_c, np.nan)
+    final_residual = residual(optimized.x)
+    final_rms = _raw_tdoa_rms(
+        refined_mics_c,
+        refined_sources_c,
+        measurements,
+        speed_of_sound,
+        event_mask=event_mask,
+    )
+    accepted = _accept_refinement(
+        initial_residual,
+        final_residual,
         mode=mode,
+        improvement_tolerance=improvement_tolerance,
+    )
+    diagnostics = _diagnostics(
+        mode=mode,
+        attempted=True,
+        accepted=accepted,
+        initial_residual=initial_residual,
+        final_residual=final_residual,
+        initial_rms=initial_rms,
+        final_rms=final_rms,
+        nfev=optimized.nfev,
+        termination=str(optimized.message),
+        reason=(
+            "accepted"
+            if accepted and optimized.success
+            else "accepted_at_budget"
+            if accepted
+            else "insufficient_improvement"
+        ),
         max_nfev=max_nfev,
         improvement_tolerance=improvement_tolerance,
     )
+    if not accepted:
+        return calibration, diagnostics
+
+    refined_mics = _inverse_gauge(
+        refined_mics_c,
+        origin,
+        basis,
+    )
+    refined_sources = _inverse_gauge(
+        refined_sources_c,
+        origin,
+        basis,
+    )
+    refined_mics.setflags(write=False)
+    refined_sources.setflags(write=False)
+    if isinstance(calibration, StratifiedCalibrationResult):
+        return replace(
+            calibration,
+            microphone_positions_m=refined_mics,
+            source_positions_m=refined_sources,
+            tdoa_rms_s=final_rms,
+        ), diagnostics
+
+    projected = np.array(refined_sources[:, :2], copy=True)
+    heights = np.abs(refined_sources[:, 2])
+    projected.setflags(write=False)
+    heights.setflags(write=False)
+    return replace(
+        calibration,
+        microphone_positions_m=refined_mics,
+        source_projected_positions_m=projected,
+        source_unsigned_heights_m=heights,
+        source_representative_positions_m=refined_sources,
+        tdoa_rms_s=final_rms,
+    ), diagnostics
 
 
 def estimate_planar_noise_sensitivity(
