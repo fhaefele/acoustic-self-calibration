@@ -41,6 +41,7 @@ def test_8mic_tdoa_only_gate(event_count: int) -> None:
         metric_start_count=16,
     )
 
+    assert result.microphone_ids == measurements.microphone_ids
     assert result.status == "solved"
     assert result.microphone_positions_m is not None
     assert result.source_positions_m is not None
