@@ -66,3 +66,32 @@ def test_grid_seed_rejects_symmetric_range_differences():
     ranges = np.linalg.norm(sources[:, None] - mics, axis=2)
     with pytest.raises(ValueError, match="unobservable grid reference range"):
         initialize_grid(ranges - ranges[:, :1], tuple(range(len(cells))), config)
+
+
+def test_grid_recovery_with_16_withheld_calls():
+    from acoustic_self_calibration.measurements import reference_star_from_arrivals
+    from acoustic_self_calibration.stratified.planar_recovery import _recover
+
+    rng = np.random.default_rng(216)
+    slots = tuple((50 + 4 * r + c, r, c) for r in range(4) for c in range(4))
+    ids = tuple(m for m, _, _ in slots)
+    config = ArrayConfiguration("grid", provenance="test", grid_slots=slots)
+    microphones = np.array([([0, 0.5, 1.1, 2][c], [0, 0.7, 1.3, 1.8][r], 0) for _, r, c in slots])
+    calls = rng.uniform([-1, -1, 1.0], [3, 3, 4], (40, 3))
+    times = np.linalg.norm(calls[:, None] - microphones, axis=2) / 343.0
+    data = reference_star_from_arrivals(
+        times + rng.normal(0, 2e-6, times.shape),
+        np.full_like(times, 2e-6),
+        receiver_event_times_s=np.arange(40),
+        microphone_ids=ids,
+        reference_microphone=ids[4],
+    )
+    result = _recover(data, config, 343.0, 50)
+    assert result.status == "solved" and result.diagnostics.validation_event_count == 16
+    assert result.validation is not None and result.validation.independent_coordinate_count == 32
+    assert (
+        result.microphone_positions_m is not None
+        and result.source_representative_positions_m is not None
+    )
+    np.testing.assert_allclose(result.microphone_positions_m, microphones, atol=0.005)
+    np.testing.assert_allclose(result.source_representative_positions_m, calls, atol=0.05)

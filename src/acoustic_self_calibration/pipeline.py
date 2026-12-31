@@ -334,6 +334,7 @@ def calibrate_audio(
             array_configuration,
             speed_of_sound=speed_of_sound,
             mode="huber" if refinement == "huber" else "wls",
+            source_half_space_sign=1 if source_region else None,
             max_nfev=refinement_max_nfev,
         )
     if refinement == "timing" or (refinement != "none" and not structured):

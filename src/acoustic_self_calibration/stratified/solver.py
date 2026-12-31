@@ -78,6 +78,9 @@ class StratifiedCalibrationDiagnostics:
     spatial_observable_rank: int | None = None
     spatial_parameter_count: int | None = None
     spatial_relative_std_limit: float | None = None
+    full_array_seed: str | None = None
+    validation_event_ids: tuple[int, ...] = ()
+    validation_pairs: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -3703,6 +3706,16 @@ def calibrate_planar_tdoa(
             microphone_ids=original_microphone_ids,
             angle_constraint=original_angle_constraint,
         )
+        if original_angle_constraint is None and restored.status == "failed":
+            from .planar_recovery import recover_planar
+
+            return recover_planar(
+                restored,
+                input_measurements,
+                None,
+                speed_of_sound,
+                source_half_space_sign=source_half_space_sign,
+            )
         return _apply_source_half_space_prior(restored, source_half_space_sign)
     if (
         core.source_projected_positions_m is None

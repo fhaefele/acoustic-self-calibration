@@ -13,7 +13,13 @@ from .refinement import _MeasurementObjective, _raw_tdoa_rms
 
 
 def apply_array_configuration(
-    calibration, measurements, configuration, *, speed_of_sound, **options
+    calibration,
+    measurements,
+    configuration,
+    *,
+    speed_of_sound,
+    source_half_space_sign=None,
+    **options,
 ):
     """Apply the same declared-construction semantics to audio and TDOA stages."""
     reason = configuration.metric_ambiguity_reason()
@@ -32,8 +38,20 @@ def apply_array_configuration(
                 rejection_reasons=(*calibration.diagnostics.rejection_reasons, reason),
             ),
         )
-    return refine_structured(
+    from .planar_recovery import recover_planar
+
+    fitted = refine_structured(
         calibration, measurements, configuration, speed_of_sound=speed_of_sound, **options
+    )
+    return recover_planar(
+        fitted,
+        measurements,
+        configuration,
+        speed_of_sound,
+        source_half_space_sign=source_half_space_sign
+        if source_half_space_sign is not None
+        else fitted.source_half_space_sign,
+        max_nfev=options.get("max_nfev", 200),
     )
 
 
@@ -156,7 +174,14 @@ def structured_coordinates(microphones, ids, configuration: ArrayConfiguration):
 
 
 def refine_structured(
-    calibration, measurements, configuration, *, speed_of_sound, mode="wls", max_nfev=200
+    calibration,
+    measurements,
+    configuration,
+    *,
+    speed_of_sound,
+    mode="wls",
+    max_nfev=200,
+    require_convergence=False,
 ):
     """Fit unknown spacings and per-event sources within the construction exactly."""
     if (
@@ -201,6 +226,8 @@ def refine_structured(
         loss="huber" if mode == "huber" else "linear",
         max_nfev=max_nfev,
     )
+    if require_convergence and not optimized.success:
+        raise ValueError("construction fit did not converge")
     microphones, refined_sources = unpack(optimized.x)
     sensitivity = planar_noise_sensitivity(
         objective.jacobian(

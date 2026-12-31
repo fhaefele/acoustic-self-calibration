@@ -304,6 +304,15 @@ def calibration_result_to_dict(
                 "reduced_chi_square": _json_array(diagnostics.planar_reduced_chi_square),
             },
             "validation_unresolved_event_ids": list(diagnostics.validation_unresolved_event_ids),
+            "full_array_seed": diagnostics.full_array_seed,
+            "planar_validation_rms_s": (
+                calibration.validation.rms_s
+                if isinstance(calibration, PlanarCalibrationResult)
+                and calibration.validation is not None
+                else None
+            ),
+            "validation_event_ids": list(diagnostics.validation_event_ids),
+            "validation_pairs": [list(pair) for pair in diagnostics.validation_pairs],
             "selected_hypothesis": selected,
             "ambiguity": {
                 "class_count": (
