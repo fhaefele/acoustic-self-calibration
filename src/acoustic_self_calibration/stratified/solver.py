@@ -3906,7 +3906,7 @@ def calibrate_planar_tdoa(
     # positions. Joint Huber-then-WLS polish before the sensitivity gate so
     # completion residuals do not inflate chi-square into a false weak verdict.
     if result.status == "solved" and microphone_count > 8:
-        from .refinement import polish_huber_then_wls
+        from .refinement import _MeasurementObjective, polish_huber_then_wls
 
         polished_planar, polish_diagnostics = polish_huber_then_wls(
             result,
@@ -3921,9 +3921,28 @@ def calibrate_planar_tdoa(
             and polished_planar.source_unsigned_heights_m is not None
             and polished_planar.source_representative_positions_m is not None
             and polished_planar.tdoa_rms_s is not None
-            and (result.tdoa_rms_s is None or polished_planar.tdoa_rms_s <= result.tdoa_rms_s)
         ):
-            result = polished_planar
+            # Correlated star errors can decrease chi-square while increasing
+            # raw pair RMS. Compare WLS against the original expanded scene
+            # in the same coordinates used by the uncertainty gate.
+            keep = result.tdoa_rms_s is None or polished_planar.tdoa_rms_s <= result.tdoa_rms_s
+            if polish_diagnostics.mode == "wls" and original_angle_constraint is None:
+                assert result.microphone_positions_m is not None
+                assert result.source_representative_positions_m is not None
+                supported = np.isfinite(result.source_representative_positions_m).all(axis=1)
+                objective = _MeasurementObjective(
+                    input_measurements, speed_of_sound, event_mask=supported
+                )
+                before = objective.residual(
+                    result.microphone_positions_m, result.source_representative_positions_m
+                )
+                after = objective.residual(
+                    polished_planar.microphone_positions_m,
+                    polished_planar.source_representative_positions_m,
+                )
+                keep = np.linalg.norm(after) < np.linalg.norm(before)
+            if keep:
+                result = polished_planar
     return _assess_planar_noise_sensitivity(
         _apply_source_half_space_prior(result, source_half_space_sign),
         input_measurements,

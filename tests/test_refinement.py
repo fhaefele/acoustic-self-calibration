@@ -532,3 +532,29 @@ def test_timing_does_not_fill_missing_arrivals():
     )
     result, info = refine_calibration(scene, partial, mode="timing", speed_of_sound=343.0)
     assert result is scene and not info.attempted and info.reason == "incomplete_arrivals"
+
+
+def test_expanded_planar_wls_accepts_lower_chi_square_despite_higher_raw_rms():
+    from acoustic_self_calibration.chirps import make_chirp_scene
+    from acoustic_self_calibration.stratified.solver import calibrate_planar_tdoa
+
+    scene = make_chirp_scene(16, event_count=40, seed=12)
+    arrivals = (
+        np.linalg.norm(
+            scene.source_positions_at_events_m[:, None] - scene.microphone_positions_m, axis=2
+        )
+        / 343.0
+    )
+    arrivals += np.random.default_rng(1725).normal(scale=2e-6, size=arrivals.shape)
+    data = reference_star_from_arrivals(
+        arrivals - arrivals[:, :1],
+        np.full_like(arrivals, 2e-6),
+        receiver_event_times_s=scene.event_times_s,
+        reference_microphone=0,
+    )
+    result = calibrate_planar_tdoa(data, source_half_space_sign=1)
+    assert result.status == "solved"
+    assert result.diagnostics.planar_fit_p_value is not None
+    assert result.diagnostics.planar_fit_p_value > 0.001
+    assert result.source_representative_positions_m is not None
+    assert np.isfinite(result.source_representative_positions_m).all()
