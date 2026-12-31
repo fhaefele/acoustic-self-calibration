@@ -21,6 +21,7 @@ from .hypotheses import (
     MeasurementSplit,
     cluster_equivalent_hypotheses,
 )
+from .identifiability import GeometryNoiseSensitivity
 from .metric_upgrade import upgrade_metric_3d_overdetermined
 from .model_selection import (
     ModelComparisonResult,
@@ -155,6 +156,12 @@ def _assess_planar_noise_sensitivity(
         measurements,
         speed_of_sound=speed_of_sound,
     )
+    return _with_planar_sensitivity(result, sensitivity)
+
+
+def _with_planar_sensitivity(
+    result: PlanarCalibrationResult, sensitivity: GeometryNoiseSensitivity
+) -> PlanarCalibrationResult:
     noise_sensitive = sensitivity.relative_weakest_std > 0.05
     poor_fit = sensitivity.fit_p_value is not None and sensitivity.fit_p_value < 0.001
     weak = noise_sensitive or poor_fit
