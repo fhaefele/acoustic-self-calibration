@@ -86,7 +86,23 @@ def _refinement_dict(
 ) -> dict[str, Any]:
     diagnostics = result.refinement_diagnostics
     pre = result.pre_refinement_calibration
+    timing = {}
+    if diagnostics is not None and diagnostics.arrival_offsets_s is not None:
+        sources = result.source_positions_m
+        assert sources is not None
+        timing = {
+            "fit_event_ids": _json_array(
+                result.measurements.event_ids[np.isfinite(sources).all(axis=1)]
+            ),
+            "arrival_offsets_s": list(diagnostics.arrival_offsets_s),
+            "microphone_ids": list(result.measurements.microphone_ids),
+            "offset_convention": "zero-mean effective shifts; subtract offset[j] - offset[i] from pair (i, j)",
+            "pooled_arrival_sigma_s": diagnostics.pooled_arrival_sigma_s,
+            "corrected_tdoa_rms_s": diagnostics.corrected_tdoa_rms_s,
+            "corrected_tdoa_s": _json_array(result.corrected_tdoa_s),
+        }
     return {
+        **timing,
         "mode": result.refinement_mode,
         "attempted": False if diagnostics is None else diagnostics.attempted,
         "applied": False if diagnostics is None else diagnostics.accepted,

@@ -80,9 +80,9 @@ def _add_solver_options(parser: argparse.ArgumentParser) -> None:
     )
     solver.add_argument(
         "--refinement",
-        choices=("none", "wls", "huber"),
+        choices=("none", "wls", "huber", "timing"),
         default="none",
-        help="optional post-selection measurement-only nonlinear refinement",
+        help="optional post-selection refinement (timing fits regularized channel shifts with equal arrival weights)",
     )
     solver.add_argument("--refinement-max-nfev", type=int, default=200)
     solver.add_argument(
@@ -277,7 +277,16 @@ def _run_calibrate(args: argparse.Namespace) -> int:
         f"source states: {0 if result.source_positions_m is None else len(result.source_positions_m)}"
     )
     if result.rms_tdoa_residual_s is not None:
-        print(f"TDOA RMS residual: {1e6 * result.rms_tdoa_residual_s:.3f} us")
+        label = "Raw TDOA" if args.refinement == "timing" else "TDOA"
+        print(f"{label} RMS residual: {1e6 * result.rms_tdoa_residual_s:.3f} us")
+    if args.refinement == "timing" and result.refinement_diagnostics is not None:
+        diagnostics = result.refinement_diagnostics
+        if result.source_positions_m is not None:
+            localized = int(np.isfinite(result.source_positions_m).all(axis=1).sum())
+            print(f"Localized events: {localized} of {result.detected_event_count}")
+        print(f"Timing refinement: {diagnostics.reason}")
+        if diagnostics.corrected_tdoa_rms_s is not None:
+            print(f"Corrected TDOA RMS residual: {1e6 * diagnostics.corrected_tdoa_rms_s:.3f} us")
     print(f"JSON: {paths.json}")
     print(
         f"figure: {paths.figure}"

@@ -47,6 +47,8 @@ def test_calibrate_subcommand_parses_stratified_options() -> None:
             "--root-start-count",
             "48",
             "--no-temporal-tracking",
+            "--refinement",
+            "timing",
         ]
     )
     assert args.command == "calibrate"
@@ -55,6 +57,7 @@ def test_calibrate_subcommand_parses_stratified_options() -> None:
     assert args.event_min_gap_ms == pytest.approx(50.0)
     assert args.root_start_count == 48
     assert args.no_temporal_tracking is True
+    assert args.refinement == "timing"
 
 
 def test_old_bayesian_solver_options_are_rejected() -> None:

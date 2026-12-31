@@ -23,7 +23,7 @@ from .stratified.solver import (
 )
 
 AudioModel = Literal["general_3d", "receiver2d_source3d"]
-RefinementMode = Literal["none", "wls", "huber"]
+RefinementMode = Literal["none", "wls", "huber", "timing"]
 
 
 @dataclass(frozen=True)
@@ -86,6 +86,18 @@ class AudioCalibrationResult:
     @property
     def tdoa_s(self) -> np.ndarray:
         return self.measurements.tdoa_s
+
+    @property
+    def corrected_tdoa_s(self) -> np.ndarray | None:
+        """Pair times with accepted effective arrival offsets removed, including unlocalized events."""
+        diagnostics = self.refinement_diagnostics
+        if diagnostics is None or diagnostics.arrival_offsets_s is None:
+            return None
+        corrected = (
+            self.tdoa_s - self.measurements.pair_incidence_matrix() @ diagnostics.arrival_offsets_s
+        )
+        corrected.setflags(write=False)
+        return corrected
 
     @property
     def tdoa_sigma_s(self) -> np.ndarray:
@@ -184,6 +196,11 @@ def calibrate_audio(
     motion prior. Optional temporal lag tracking is only an event-association heuristic
     and can be disabled diagnostically. Geometry is solved from the immutable
     reference-star TDOA contract by the stratified backend.
+
+    With refinement="timing", the backend fits shared, regularized arrival shifts
+    with equal arrival weights after scene selection and construction fitting.
+    These shifts may absorb geometry errors. Raw observations and the detector
+    time base are preserved. See corrected_tdoa_s and refinement_diagnostics.
     """
     values = np.asarray(audio, dtype=float)
     if values.ndim != 2:
@@ -219,8 +236,8 @@ def calibrate_audio(
         raise ValueError("same_side requires the planar model")
     if angle_constraint is not None and model != "receiver2d_source3d":
         raise ValueError("angle_constraint requires the planar model")
-    if refinement not in {"none", "wls", "huber"}:
-        raise ValueError("refinement must be 'none', 'wls', or 'huber'")
+    if refinement not in {"none", "wls", "huber", "timing"}:
+        raise ValueError("refinement must be 'none', 'wls', 'huber', or 'timing'")
     if refinement_max_nfev < 1:
         raise ValueError("refinement_max_nfev must be positive")
     if refinement_improvement_tolerance < 0.0:
@@ -302,17 +319,6 @@ def calibrate_audio(
         "t",
         "grid",
     }
-    if refinement != "none" and not structured:
-        pre_refinement = calibration
-        calibration, refinement_diagnostics = refine_calibration(
-            calibration,
-            measurements,
-            speed_of_sound=speed_of_sound,
-            mode=refinement,
-            max_nfev=refinement_max_nfev,
-            improvement_tolerance=refinement_improvement_tolerance,
-        )
-
     if structured and array_configuration is not None:
         from .stratified.structured import apply_array_configuration
 
@@ -330,6 +336,18 @@ def calibrate_audio(
             mode="huber" if refinement == "huber" else "wls",
             max_nfev=refinement_max_nfev,
         )
+    if refinement == "timing" or (refinement != "none" and not structured):
+        pre_refinement = calibration
+        calibration, refinement_diagnostics = refine_calibration(
+            calibration,
+            measurements,
+            speed_of_sound=speed_of_sound,
+            mode=refinement,
+            configuration=array_configuration if structured else None,
+            max_nfev=refinement_max_nfev,
+            improvement_tolerance=refinement_improvement_tolerance,
+        )
+
     if source_region == "same_side":
         from .stratified.solver import _apply_source_half_space_prior
 
