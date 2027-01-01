@@ -153,3 +153,64 @@ def test_cli_help_contains_stratified_terms_only(
     assert "posterior" not in help_text
     assert "motion prior" not in help_text
     assert "laplace" not in help_text
+
+
+def test_calibrate_coherent_window_preserves_original_event_ids(tmp_path, capsys):
+    from scipy.io import wavfile
+
+    from acoustic_self_calibration.chirps import make_chirp_scene
+
+    scene = make_chirp_scene(12, layout="cross", event_count=20)
+    # The fixture renders 20 chirps. Keep its first 13 and the quiet tail.
+    audio = scene.audio.copy()
+    audio[round((scene.event_times_s[13] - 0.05) * scene.sample_rate_hz) :] = 0
+    # Add detector-only transients before and after the synchronized recording.
+    audio[[4800, len(audio) - 4800], 0] = np.max(np.abs(audio))
+    wav = tmp_path / "pass.wav"
+    wavfile.write(wav, scene.sample_rate_hz, audio)
+    config = tmp_path / "cross.json"
+    config.write_text(
+        json.dumps(
+            {
+                "name": "cross",
+                "provenance": "synthetic",
+                "arms": [[0, 1, 3, 5, 7, 9, 11], [0, 2, 4, 6, 8, 10]],
+                "rays": [[0, 1], [0, 2]],
+                "angle_deg": 90.0,
+            }
+        )
+    )
+    code = main(
+        [
+            "calibrate",
+            str(wav),
+            "-o",
+            str(tmp_path / "result"),
+            "--array-config",
+            str(config),
+            "--event-channel",
+            "0",
+            "--coherent-window",
+            "0.7",
+        ]
+    )
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert code == 0, result["diagnostics"]
+    assert "Calibration window only: 13 of 15" in capsys.readouterr().out
+    m = result["measurements"]
+    assert m["event_ids"] == list(range(1, 14))
+    coverage = m["coverage"]
+    assert coverage["complete"] and coverage["scope"] == "coherent_window"
+    assert coverage["excluded_event_ids"] == [0, 14]
+    assert m["event_samples"] == coverage["recording_event_samples"][1:-1]
+    assert result["settings"]["coherent_window"] == 0.7
+    assert np.allclose(
+        m["receiver_event_times_s"], np.array(m["event_samples"]) / scene.sample_rate_hz
+    )
+
+
+@pytest.mark.parametrize("threshold", ["nan", "inf", "0", "1.1"])
+def test_coherent_window_rejects_bad_threshold_before_wav_io(threshold):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["calibrate", "input.wav", "--coherent-window", threshold])
+    assert exc.value.code == 2

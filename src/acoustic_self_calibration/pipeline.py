@@ -42,6 +42,7 @@ class AudioCalibrationResult:
     array_configuration: ArrayConfiguration | None = None
     coordinate_frame: MicrophoneFrame | None = None
     timing_uncertainty_model: Literal["confidence", "waveform"] = "confidence"
+    recording_detection: EventDetection | None = None
 
     @property
     def event_times_s(self) -> np.ndarray:
@@ -173,6 +174,7 @@ def calibrate_audio(
     best_sigma_samples: float = 0.35,
     worst_sigma_samples: float = 4.0,
     timing_uncertainty: Literal["confidence", "waveform"] = "confidence",
+    coherent_window: float | None = None,
     receiver_subset_budget: int = 3,
     event_subset_budget: int = 2,
     root_start_count: int = 32,
@@ -196,6 +198,10 @@ def calibrate_audio(
     motion prior. Optional temporal lag tracking is only an event-association heuristic
     and can be disabled diagnostically. Geometry is solved from the immutable
     reference-star TDOA contract by the stratified backend.
+
+    With coherent_window set, select the longest consecutive run with mean
+    detector-to-receiver correlation at least this high before fitting geometry.
+    Coverage refers to that run. recording_detection retains every detection.
 
     With refinement="timing", the backend fits shared, regularized arrival shifts
     with equal arrival weights after scene selection and construction fitting.
@@ -266,7 +272,18 @@ def calibrate_audio(
         best_sigma_samples=best_sigma_samples,
         worst_sigma_samples=worst_sigma_samples,
         timing_uncertainty=timing_uncertainty,
+        coherent_window=coherent_window,
     )
+    recording_detection = None
+    if coherent_window is not None:
+        recording_detection = detection
+        selected = measurements.event_ids
+        detection = replace(
+            detection,
+            event_samples=detection.event_samples[selected],
+            receiver_event_times_s=detection.receiver_event_times_s[selected],
+            prominence=detection.prominence[selected],
+        )
     if microphone_ids is not None:
         measurements = replace(
             measurements,
@@ -398,6 +415,7 @@ def calibrate_audio(
         calibration=calibration,
         measurements=measurements,
         detection=detection,
+        recording_detection=recording_detection,
         speed_of_sound_mps=float(speed_of_sound),
         model=model,
         temporal_tracking_enabled=bool(use_temporal_tracking),

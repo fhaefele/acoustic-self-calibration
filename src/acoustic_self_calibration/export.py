@@ -335,6 +335,15 @@ def calibration_result_to_dict(
             },
         },
     }
+    if result.recording_detection is not None:
+        original = result.recording_detection
+        coverage = document["measurements"]["coverage"]
+        coverage["scope"] = "coherent_window"
+        coverage["recording_detected_event_count"] = len(original.event_samples)
+        coverage["excluded_event_ids"] = np.setdiff1d(
+            np.arange(len(original.event_samples)), result.measurements.event_ids
+        ).tolist()
+        coverage["recording_event_samples"] = original.event_samples.tolist()
     if ground_truth is not None and result.microphone_positions_m is not None:
         document["reference"] = ground_truth_to_dict(ground_truth)
         if isinstance(calibration, PlanarCalibrationResult):

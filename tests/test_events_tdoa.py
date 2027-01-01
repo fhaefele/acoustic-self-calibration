@@ -1,7 +1,9 @@
 import numpy as np
+import pytest
 
 from acoustic_self_calibration.events import (
     EventDetection,
+    _coherent_window,
     _lag_candidates,
     _normalized_correlation_curve,
     estimate_event_tdoa_measurements,
@@ -145,3 +147,21 @@ def test_narrowband_timing_keeps_raw_peak_without_low_frequency_support() -> Non
     raw_lags, _ = _lag_candidates(raw, **peak_options, timing_correlation=None)
     refined_lags, _ = _lag_candidates(raw, **peak_options, timing_correlation=timing)
     np.testing.assert_array_equal(raw_lags, refined_lags)
+
+
+def test_coherent_window_excludes_self_match_and_breaks_ties_by_time():
+    scores = np.full((27, 4), 0.9)
+    scores[:, 2] = 1.0
+    scores[[0, 13, 26], 0] = 0.83
+    assert _coherent_window(scores, 2, 0.89) == slice(1, 13)
+    scores[4, 3] = 0.0
+    assert _coherent_window(scores, 2, 0.89) == slice(14, 26)
+    scores[20, 1] = 0.0
+    with pytest.raises(ValueError, match="fewer than the 12 required"):
+        _coherent_window(scores, 2, 0.89)
+
+
+@pytest.mark.parametrize("threshold", [0.0, -0.1, 1.01, np.inf, np.nan])
+def test_coherent_window_rejects_invalid_threshold(threshold):
+    with pytest.raises(ValueError, match="coherent_window"):
+        _coherent_window(np.ones((15, 4)), 2, threshold)
