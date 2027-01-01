@@ -33,7 +33,7 @@ def _write_scene(path: Path, *, offset: float = 0.0) -> Path:
     )
 
 
-def test_calibrate_subcommand_parses_short_output_and_reference() -> None:
+def test_calibrate_subcommand_parses_stratified_options() -> None:
     args = build_parser().parse_args(
         [
             "calibrate",
@@ -42,26 +42,27 @@ def test_calibrate_subcommand_parses_short_output_and_reference() -> None:
             "run01",
             "-r",
             "truth.json",
-            "--estimate-speed-of-sound",
-            "--distance-prior",
-            "0,1,1.234,0.002",
+            "--event-min-gap-ms",
+            "50",
+            "--root-start-count",
+            "48",
+            "--no-temporal-tracking",
+            "--refinement",
+            "timing",
         ]
     )
     assert args.command == "calibrate"
     assert args.output == Path("run01")
     assert args.reference == Path("truth.json")
-    assert args.estimate_speed_of_sound is True
-    assert len(args.distance_prior) == 1
-    prior = args.distance_prior[0]
-    assert prior.microphone_a == 0
-    assert prior.microphone_b == 1
-    assert prior.distance_m == pytest.approx(1.234)
-    assert prior.sigma_m == pytest.approx(0.002)
+    assert args.event_min_gap_ms == pytest.approx(50.0)
+    assert args.root_start_count == 48
+    assert args.no_temporal_tracking is True
+    assert args.refinement == "timing"
 
 
-def test_calibrate_rejects_malformed_distance_prior() -> None:
+def test_old_bayesian_solver_options_are_rejected() -> None:
     with pytest.raises(SystemExit):
-        build_parser().parse_args(["calibrate", "recording.wav", "--distance-prior", "0,1,1.0"])
+        build_parser().parse_args(["calibrate", "recording.wav", "--motion-sigma-mps", "3"])
 
 
 def test_old_flat_cli_is_rejected() -> None:
@@ -106,3 +107,110 @@ def test_compare_writes_json_and_png(tmp_path: Path) -> None:
     assert document["comparison"]["reference_path"] == str(reference)
     assert document["evaluation"]["microphones"]["rms_error_m"] < 1e-12
     assert document["evaluation"]["source"]["rms_error_m"] < 1e-12
+
+
+def test_planar_model_and_constraint_options_parse() -> None:
+    args = build_parser().parse_args(
+        [
+            "calibrate",
+            "recording.wav",
+            "--model",
+            "receiver2d-source3d",
+            "--right-angle",
+            "3,0,7",
+            "--constraint-provenance",
+            "survey",
+            "--refinement",
+            "huber",
+            "--refinement-max-nfev",
+            "75",
+            "--refinement-improvement-tolerance",
+            "1e-7",
+        ]
+    )
+    assert args.model == "receiver2d-source3d"
+    assert args.right_angle == (3, 0, 7)
+    assert args.constraint_provenance == "survey"
+    assert args.refinement == "huber"
+    assert args.refinement_max_nfev == 75
+    assert args.refinement_improvement_tolerance == pytest.approx(1e-7)
+
+
+def test_cli_help_contains_stratified_terms_only(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["calibrate", "--help"])
+    help_text = capsys.readouterr().out.lower()
+    assert "stratified" in help_text
+    assert "receiver2d-source3d" in help_text
+    assert "refinement" in help_text
+    assert "wls" in help_text
+    assert "huber" in help_text
+    assert "refinement-max-nfev" in help_text
+    assert "refinement-improvement-tolerance" in help_text
+    assert "bayesian" not in help_text
+    assert "posterior" not in help_text
+    assert "motion prior" not in help_text
+    assert "laplace" not in help_text
+
+
+def test_calibrate_coherent_window_preserves_original_event_ids(tmp_path, capsys):
+    from scipy.io import wavfile
+
+    from acoustic_self_calibration.chirps import make_chirp_scene
+
+    scene = make_chirp_scene(12, layout="cross", event_count=20)
+    # The fixture renders 20 chirps. Keep its first 13 and the quiet tail.
+    audio = scene.audio.copy()
+    audio[round((scene.event_times_s[13] - 0.05) * scene.sample_rate_hz) :] = 0
+    # Add detector-only transients before and after the synchronized recording.
+    audio[[4800, len(audio) - 4800], 0] = np.max(np.abs(audio))
+    wav = tmp_path / "pass.wav"
+    wavfile.write(wav, scene.sample_rate_hz, audio)
+    config = tmp_path / "cross.json"
+    config.write_text(
+        json.dumps(
+            {
+                "name": "cross",
+                "provenance": "synthetic",
+                "arms": [[0, 1, 3, 5, 7, 9, 11], [0, 2, 4, 6, 8, 10]],
+                "rays": [[0, 1], [0, 2]],
+                "angle_deg": 90.0,
+            }
+        )
+    )
+    code = main(
+        [
+            "calibrate",
+            str(wav),
+            "-o",
+            str(tmp_path / "result"),
+            "--array-config",
+            str(config),
+            "--event-channel",
+            "0",
+            "--coherent-window",
+            "0.7",
+        ]
+    )
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert code == 0, result["diagnostics"]
+    assert "Calibration window only: 13 of 15" in capsys.readouterr().out
+    m = result["measurements"]
+    assert m["event_ids"] == list(range(1, 14))
+    coverage = m["coverage"]
+    assert coverage["complete"] and coverage["scope"] == "coherent_window"
+    assert coverage["excluded_event_ids"] == [0, 14]
+    assert m["event_samples"] == coverage["recording_event_samples"][1:-1]
+    assert result["settings"]["coherent_window"] == 0.7
+    assert np.allclose(
+        m["receiver_event_times_s"], np.array(m["event_samples"]) / scene.sample_rate_hz
+    )
+
+
+@pytest.mark.parametrize("threshold", ["nan", "inf", "0", "1.1"])
+def test_coherent_window_rejects_bad_threshold_before_wav_io(threshold):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["calibrate", "input.wav", "--coherent-window", threshold])
+    assert exc.value.code == 2
