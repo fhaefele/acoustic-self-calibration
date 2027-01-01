@@ -41,7 +41,7 @@ def test_audio_api_exposes_model_and_explicit_refinement_mode() -> None:
     assert "angle_constraint" in parameters
     assert "refinement_max_nfev" in parameters
     assert "refinement_improvement_tolerance" in parameters
-    assert set(get_args(RefinementMode)) == {"none", "wls", "huber"}
+    assert set(get_args(RefinementMode)) == {"none", "wls", "huber", "timing"}
 
     audio = np.zeros((128, 8), dtype=float)
     with pytest.raises(ValueError, match="model must be"):
