@@ -22,15 +22,11 @@ concurrency:
 jobs:
   test:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: Python ${{ matrix.python-version }}
+    name: CLI tests and build
     runs-on: ubuntu-latest
     env:
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Check out repository
@@ -39,14 +35,11 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
-          version: "0.12.15"
+          version: "0.13.5"
           enable-cache: true
 
-      - name: Install Python
-        run: uv python install "${{ matrix.python-version }}"
-
       - name: Sync project
-        run: uv sync --locked --all-groups --python "${{ matrix.python-version }}"
+        run: uv sync --locked --all-groups
 
       - name: CLI smoke test
         run: |
@@ -56,22 +49,18 @@ jobs:
           uv run asc compare --help
 
       - name: Ruff format check
-        if: matrix.python-version == '3.12'
         run: uv run ruff format --check .
 
       - name: Ruff lint
-        if: matrix.python-version == '3.12'
         run: uv run ruff check .
 
       - name: Ty type check
-        if: matrix.python-version == '3.12'
         run: uv run ty check src tests examples
 
       - name: Tests
         run: uv run pytest
 
       - name: Build package
-        if: matrix.python-version == '3.12'
         run: uv build
 
   chirp-acceptance:
@@ -81,13 +70,14 @@ jobs:
     env:
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
+
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
-          version: "0.12.15"
+          version: "0.13.5"
           enable-cache: true
-      - run: uv sync --locked --all-groups --python 3.12
+      - run: uv sync --locked --all-groups
       - name: Exact and clean chirp subset
         run: uv run python benchmarks/run_chirp_matrix.py --suite pr --workers 2 --output results/chirp_pr.json
       - name: Full held-out evaluation

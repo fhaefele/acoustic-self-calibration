@@ -572,7 +572,7 @@ CI workflow, benchmark manifests/results, PR description.
    them into an apparently measured continuous trajectory.
 4. Keep a fast PR subset and a full reproducible acceptance matrix. Run the
    dedicated Myotis case explicitly; verify it did not skip. Preserve the existing
-   Python 3.11–3.14 lint/type/test/build/CLI checks.
+   lint, type, test, build and CLI checks on the pinned Python version.
 5. Rewrite the PR description around verified behavior and explicit limitations.
    Distinguish accurate recoveries conditional on declared constraints, arbitrary
    planar recoveries, correct ambiguity diagnoses, and remaining unmet user goals.

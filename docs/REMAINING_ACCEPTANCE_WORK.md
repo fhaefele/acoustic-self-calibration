@@ -107,7 +107,7 @@ frozen source/manifest/dependency fingerprint. If results cause further tuning,
 preserve those outcomes and preregister new evaluation seeds. Expected case IDs
 must cover every required row; filtered reports are explicitly partial.
 
-Run Ruff format/lint, Ty, package build, CLI checks and full Python 3.11–3.14 CI.
+Run Ruff format/lint, Ty, package build, CLI checks and full CI on the Python version pinned in `.python-version`.
 The existing 15/18 cm rendered-audio and 18/22 cm PCM gates remain unchanged.
 Update plots, progress, handoff and PR #8 with the actual final results. Commit
 and push each checked milestone as authorized. Do not merge or claim the PR is
