@@ -420,16 +420,18 @@ def _coherent_window(confidence: np.ndarray, event_channel: int, threshold: floa
         raise ValueError("coherent_window must be in (0, 1]")
     scores = np.delete(confidence, event_channel, axis=1).mean(axis=1)
     edges = np.flatnonzero(np.diff(np.r_[False, scores >= threshold, False]))
-    runs = edges.reshape(-1, 2)
-    lengths = runs[:, 1] - runs[:, 0]
-    count = int(lengths.max(initial=0))
+    start, stop = max(
+        zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True),
+        key=lambda run: run[1] - run[0],
+        default=(0, 0),
+    )
+    count = stop - start
     if count < 12:
         raise ValueError(
             f"longest coherent window has {count} events, fewer than the 12 required "
             f"({len(scores)} events with usable audio)"
         )
-    start, stop = runs[lengths.argmax()]
-    return slice(int(start), int(stop))
+    return slice(start, stop)
 
 
 def estimate_event_tdoa_measurements(
