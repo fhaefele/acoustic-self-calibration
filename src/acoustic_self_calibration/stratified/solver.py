@@ -548,7 +548,7 @@ def _reference_star_arrivals_m(
 def _split_events(event_count: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
     if event_count < 12:
         raise ValueError("at least 12 events are required for the Milestone C solver")
-    validation_count = 8 if event_count < 32 else 16
+    validation_count = min(8, event_count - 6) if event_count < 32 else 16
     validation = tuple(
         sorted(
             set(
