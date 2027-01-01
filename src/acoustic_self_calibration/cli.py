@@ -29,6 +29,13 @@ def _right_angle_receivers(value: str) -> tuple[int, int, int]:
     return center, arm_a, arm_b
 
 
+def _correlation_threshold(value: str) -> float:
+    threshold = float(value)
+    if not 0 < threshold <= 1:
+        raise argparse.ArgumentTypeError("expected correlation in (0, 1]")
+    return threshold
+
+
 def _add_solver_options(parser: argparse.ArgumentParser) -> None:
     audio = parser.add_argument_group("event detection and TDOA")
     audio.add_argument("--event-channel", type=int)
@@ -36,6 +43,14 @@ def _add_solver_options(parser: argparse.ArgumentParser) -> None:
     audio.add_argument("--event-smooth-ms", type=float, default=0.3)
     audio.add_argument("--event-min-gap-ms", type=float, default=3.0)
     audio.add_argument("--event-prominence", type=float, default=0.003)
+    audio.add_argument(
+        "--coherent-window",
+        type=_correlation_threshold,
+        metavar="MIN_CORRELATION",
+        help="Calibrate only the longest run of at least 12 consecutive detections "
+        "whose mean correlation to the other channels meets this threshold (0, 1]. "
+        "Coverage applies only to the selected run. Default uses the entire recording.",
+    )
     audio.add_argument("--max-tau-ms", type=float, default=10.0)
     audio.add_argument("--tdoa-template-ms", type=float, default=1.8)
     audio.add_argument("--tdoa-candidates", type=int, default=8)
@@ -80,9 +95,9 @@ def _add_solver_options(parser: argparse.ArgumentParser) -> None:
     )
     solver.add_argument(
         "--refinement",
-        choices=("none", "wls", "huber"),
+        choices=("none", "wls", "huber", "timing"),
         default="none",
-        help="optional post-selection measurement-only nonlinear refinement",
+        help="optional post-selection refinement (timing fits regularized channel shifts with equal arrival weights)",
     )
     solver.add_argument("--refinement-max-nfev", type=int, default=200)
     solver.add_argument(
@@ -156,6 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _settings_dict(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "event_channel": args.event_channel,
+        "coherent_window": args.coherent_window,
         "microphone_ids": args.microphone_ids,
         "event_smooth_s": args.event_smooth_ms / 1000.0,
         "event_min_gap_s": args.event_min_gap_ms / 1000.0,
@@ -222,6 +238,7 @@ def _run_calibrate(args: argparse.Namespace) -> int:
     result = calibrate_wav(
         args.wav,
         event_channel=args.event_channel,
+        coherent_window=args.coherent_window,
         microphone_ids=(
             None
             if args.microphone_ids is None
@@ -270,6 +287,12 @@ def _run_calibrate(args: argparse.Namespace) -> int:
         ground_truth=reference,
     )
     print(f"status: {result.status}")
+    if result.recording_detection is not None:
+        print(
+            f"Calibration window only: {result.detected_event_count} of "
+            f"{len(result.recording_detection.event_samples)} detections "
+            f"({result.event_times_s[0]:.6f} to {result.event_times_s[-1]:.6f} s)"
+        )
     print(
         f"microphones: {0 if result.microphone_positions_m is None else len(result.microphone_positions_m)}"
     )
@@ -277,7 +300,16 @@ def _run_calibrate(args: argparse.Namespace) -> int:
         f"source states: {0 if result.source_positions_m is None else len(result.source_positions_m)}"
     )
     if result.rms_tdoa_residual_s is not None:
-        print(f"TDOA RMS residual: {1e6 * result.rms_tdoa_residual_s:.3f} us")
+        label = "Raw TDOA" if args.refinement == "timing" else "TDOA"
+        print(f"{label} RMS residual: {1e6 * result.rms_tdoa_residual_s:.3f} us")
+    if args.refinement == "timing" and result.refinement_diagnostics is not None:
+        diagnostics = result.refinement_diagnostics
+        if result.source_positions_m is not None:
+            localized = int(np.isfinite(result.source_positions_m).all(axis=1).sum())
+            print(f"Localized events: {localized} of {result.detected_event_count}")
+        print(f"Timing refinement: {diagnostics.reason}")
+        if diagnostics.corrected_tdoa_rms_s is not None:
+            print(f"Corrected TDOA RMS residual: {1e6 * diagnostics.corrected_tdoa_rms_s:.3f} us")
     print(f"JSON: {paths.json}")
     print(
         f"figure: {paths.figure}"

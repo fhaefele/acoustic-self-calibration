@@ -410,6 +410,30 @@ def _waveform_delay_sigma(audio, center, reference_channel, target_channel, lag,
     return lag, sigma
 
 
+def _coherent_window(confidence: np.ndarray, event_channel: int, threshold: float) -> slice:
+    """Longest consecutive run of strong matches, with earliest tie break.
+
+    Score before geometry fitting and exclude the detector's perfect self-match.
+    Never join runs across rejected detections.
+    """
+    if not 0 < threshold <= 1:
+        raise ValueError("coherent_window must be in (0, 1]")
+    scores = np.delete(confidence, event_channel, axis=1).mean(axis=1)
+    edges = np.flatnonzero(np.diff(np.r_[False, scores >= threshold, False]))
+    start, stop = max(
+        zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True),
+        key=lambda run: run[1] - run[0],
+        default=(0, 0),
+    )
+    count = stop - start
+    if count < 12:
+        raise ValueError(
+            f"longest coherent window has {count} events, fewer than the 12 required "
+            f"({len(scores)} events with usable audio)"
+        )
+    return slice(start, stop)
+
+
 def estimate_event_tdoa_measurements(
     audio: np.ndarray,
     sample_rate: int,
@@ -425,6 +449,7 @@ def estimate_event_tdoa_measurements(
     best_sigma_samples: float = 0.35,
     worst_sigma_samples: float = 4.0,
     timing_uncertainty: Literal["confidence", "waveform"] = "confidence",
+    coherent_window: float | None = None,
 ) -> EventTDOAMeasurements:
     """Estimate cycle-consistent event TDOAs in a mic-0 reference-star basis.
 
@@ -513,6 +538,15 @@ def estimate_event_tdoa_measurements(
             selected_lags, selected_confidence = _select_independent_lags(candidates)
         arrival_lags[:, channel] = selected_lags
         arrival_confidence[:, channel] = selected_confidence
+
+    if coherent_window is not None:
+        selected = _coherent_window(arrival_confidence, event_channel, coherent_window)
+        # Preserve event IDs and clocks from the original recording. Estimate
+        # relative precision on the same population used for calibration.
+        event_ids = event_ids[selected]
+        events = events[selected]
+        arrival_lags = arrival_lags[selected]
+        arrival_confidence = arrival_confidence[selected]
 
     arrival_sigma_s = arrival_sigma_from_confidence(
         arrival_confidence,

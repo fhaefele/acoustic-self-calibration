@@ -86,7 +86,23 @@ def _refinement_dict(
 ) -> dict[str, Any]:
     diagnostics = result.refinement_diagnostics
     pre = result.pre_refinement_calibration
+    timing = {}
+    if diagnostics is not None and diagnostics.arrival_offsets_s is not None:
+        sources = result.source_positions_m
+        assert sources is not None
+        timing = {
+            "fit_event_ids": _json_array(
+                result.measurements.event_ids[np.isfinite(sources).all(axis=1)]
+            ),
+            "arrival_offsets_s": list(diagnostics.arrival_offsets_s),
+            "microphone_ids": list(result.measurements.microphone_ids),
+            "offset_convention": "zero-mean effective shifts; subtract offset[j] - offset[i] from pair (i, j)",
+            "pooled_arrival_sigma_s": diagnostics.pooled_arrival_sigma_s,
+            "corrected_tdoa_rms_s": diagnostics.corrected_tdoa_rms_s,
+            "corrected_tdoa_s": _json_array(result.corrected_tdoa_s),
+        }
     return {
+        **timing,
         "mode": result.refinement_mode,
         "attempted": False if diagnostics is None else diagnostics.attempted,
         "applied": False if diagnostics is None else diagnostics.accepted,
@@ -288,6 +304,16 @@ def calibration_result_to_dict(
                 "reduced_chi_square": _json_array(diagnostics.planar_reduced_chi_square),
             },
             "validation_unresolved_event_ids": list(diagnostics.validation_unresolved_event_ids),
+            "full_array_seed": diagnostics.full_array_seed,
+            "full_array_source_rms_std_m": diagnostics.full_array_source_rms_std_m,
+            "planar_validation_rms_s": (
+                calibration.validation.rms_s
+                if isinstance(calibration, PlanarCalibrationResult)
+                and calibration.validation is not None
+                else None
+            ),
+            "validation_event_ids": list(diagnostics.validation_event_ids),
+            "validation_pairs": [list(pair) for pair in diagnostics.validation_pairs],
             "selected_hypothesis": selected,
             "ambiguity": {
                 "class_count": (
@@ -309,6 +335,15 @@ def calibration_result_to_dict(
             },
         },
     }
+    if result.recording_detection is not None:
+        original = result.recording_detection
+        coverage = document["measurements"]["coverage"]
+        coverage["scope"] = "coherent_window"
+        coverage["recording_detected_event_count"] = len(original.event_samples)
+        coverage["excluded_event_ids"] = np.setdiff1d(
+            np.arange(len(original.event_samples)), result.measurements.event_ids
+        ).tolist()
+        coverage["recording_event_samples"] = original.event_samples.tolist()
     if ground_truth is not None and result.microphone_positions_m is not None:
         document["reference"] = ground_truth_to_dict(ground_truth)
         if isinstance(calibration, PlanarCalibrationResult):

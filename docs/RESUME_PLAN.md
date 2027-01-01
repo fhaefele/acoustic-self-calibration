@@ -19,7 +19,7 @@ Use [AGENT_HANDOFF.md](AGENT_HANDOFF.md), the authoritative
    honest event coverage and verified construction evidence. Do not relabel weak
    geometry as solved or assume that 12 channels imply uniqueness.
 6. Finish M8 evidence/plots/docs and verify Ruff, Ty, full pytest, build, CLI and
-   Python 3.11–3.14 CI. Report missing/unmet acceptance explicitly in PR #8.
+   CI with the pinned Python version. Report missing/unmet acceptance explicitly in PR #8.
 7. Commit and push coherent checked changes as authorized. Do not merge the PR.
 
 Commands and manifests are documented in `VALIDATION.md`; archived reports are

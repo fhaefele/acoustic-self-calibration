@@ -938,7 +938,7 @@ uv run pytest
 uv build
 ```
 
-Retain the Python 3.11–3.14 matrix. During staging, new not-yet-implemented end-to-end
+Use the Python version pinned in `.python-version`. During staging, new not-yet-implemented end-to-end
 specifications may be explicitly marked strict expected-failure with an owner, reason,
 and removal milestone, or isolated in a documented specification job. Do not disable
 previously passing tests, blanket-xfail algebraic errors, or claim pending gates pass.

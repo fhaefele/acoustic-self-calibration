@@ -9,6 +9,7 @@ from acoustic_self_calibration.simulation import make_random_3d_pulse_scene
 from acoustic_self_calibration.stratified.solver import (
     _normalize_reference_star_measurements,
     _seed_event_families,
+    _split_events,
     calibrate_tdoa,
 )
 
@@ -210,3 +211,12 @@ def test_seed_event_families_are_prefix_stable() -> None:
         assert all(len(set(seed)) == 6 for seed in family)
     for small, large in zip(families, families[1:], strict=False):
         assert large[: len(small)] == small
+
+
+@pytest.mark.parametrize("count,held", [(12, 6), (13, 7), (14, 8), (31, 8), (32, 16)])
+def test_short_recording_split_preserves_six_fitting_events(count, held):
+    fitting, validation = _split_events(count)
+    assert len(fitting) >= 6
+    assert len(validation) == held
+    assert sorted(fitting + validation) == list(range(count))
+    assert {0, count - 1} <= set(fitting)

@@ -176,9 +176,8 @@ uv run pytest
 uv build
 ```
 
-Feature-branch pushes in this repository do not trigger the full GitHub Actions matrix.
-Unless a pull request/manual dispatch has run, local/static checks should not be described
-as the Python 3.11-3.14 CI matrix passing.
+Local runs and both CI jobs use the CPython version pinned in `.python-version`
+through uv. Report local checks separately from GitHub Actions results.
 
 ## Interpretation
 

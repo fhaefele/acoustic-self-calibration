@@ -113,6 +113,9 @@ def test_planar_half_space_prior_orients_and_reports_signs() -> None:
     assert np.all(signed_heights > 0.0)
 
     # Prior is orientation only: mic geometry and unsigned heights unchanged.
+    assert blind.microphone_positions_m is not None
+    assert blind.source_unsigned_heights_m is not None
+    assert signed.source_unsigned_heights_m is not None
     assert np.allclose(
         signed.microphone_positions_m,
         blind.microphone_positions_m,

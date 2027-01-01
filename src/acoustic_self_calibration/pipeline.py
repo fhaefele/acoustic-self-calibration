@@ -23,7 +23,7 @@ from .stratified.solver import (
 )
 
 AudioModel = Literal["general_3d", "receiver2d_source3d"]
-RefinementMode = Literal["none", "wls", "huber"]
+RefinementMode = Literal["none", "wls", "huber", "timing"]
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,7 @@ class AudioCalibrationResult:
     array_configuration: ArrayConfiguration | None = None
     coordinate_frame: MicrophoneFrame | None = None
     timing_uncertainty_model: Literal["confidence", "waveform"] = "confidence"
+    recording_detection: EventDetection | None = None
 
     @property
     def event_times_s(self) -> np.ndarray:
@@ -86,6 +87,18 @@ class AudioCalibrationResult:
     @property
     def tdoa_s(self) -> np.ndarray:
         return self.measurements.tdoa_s
+
+    @property
+    def corrected_tdoa_s(self) -> np.ndarray | None:
+        """Pair times with accepted effective arrival offsets removed, including unlocalized events."""
+        diagnostics = self.refinement_diagnostics
+        if diagnostics is None or diagnostics.arrival_offsets_s is None:
+            return None
+        corrected = (
+            self.tdoa_s - self.measurements.pair_incidence_matrix() @ diagnostics.arrival_offsets_s
+        )
+        corrected.setflags(write=False)
+        return corrected
 
     @property
     def tdoa_sigma_s(self) -> np.ndarray:
@@ -161,6 +174,7 @@ def calibrate_audio(
     best_sigma_samples: float = 0.35,
     worst_sigma_samples: float = 4.0,
     timing_uncertainty: Literal["confidence", "waveform"] = "confidence",
+    coherent_window: float | None = None,
     receiver_subset_budget: int = 3,
     event_subset_budget: int = 2,
     root_start_count: int = 32,
@@ -184,6 +198,15 @@ def calibrate_audio(
     motion prior. Optional temporal lag tracking is only an event-association heuristic
     and can be disabled diagnostically. Geometry is solved from the immutable
     reference-star TDOA contract by the stratified backend.
+
+    With coherent_window set, select the longest consecutive run with mean
+    detector-to-receiver correlation at least this high before fitting geometry.
+    Coverage refers to that run. recording_detection retains every detection.
+
+    With refinement="timing", the backend fits shared, regularized arrival shifts
+    with equal arrival weights after scene selection and construction fitting.
+    These shifts may absorb geometry errors. Raw observations and the detector
+    time base are preserved. See corrected_tdoa_s and refinement_diagnostics.
     """
     values = np.asarray(audio, dtype=float)
     if values.ndim != 2:
@@ -219,8 +242,8 @@ def calibrate_audio(
         raise ValueError("same_side requires the planar model")
     if angle_constraint is not None and model != "receiver2d_source3d":
         raise ValueError("angle_constraint requires the planar model")
-    if refinement not in {"none", "wls", "huber"}:
-        raise ValueError("refinement must be 'none', 'wls', or 'huber'")
+    if refinement not in {"none", "wls", "huber", "timing"}:
+        raise ValueError("refinement must be 'none', 'wls', 'huber', or 'timing'")
     if refinement_max_nfev < 1:
         raise ValueError("refinement_max_nfev must be positive")
     if refinement_improvement_tolerance < 0.0:
@@ -249,7 +272,18 @@ def calibrate_audio(
         best_sigma_samples=best_sigma_samples,
         worst_sigma_samples=worst_sigma_samples,
         timing_uncertainty=timing_uncertainty,
+        coherent_window=coherent_window,
     )
+    recording_detection = None
+    if coherent_window is not None:
+        recording_detection = detection
+        selected = measurements.event_ids
+        detection = replace(
+            detection,
+            event_samples=detection.event_samples[selected],
+            receiver_event_times_s=detection.receiver_event_times_s[selected],
+            prominence=detection.prominence[selected],
+        )
     if microphone_ids is not None:
         measurements = replace(
             measurements,
@@ -302,17 +336,6 @@ def calibrate_audio(
         "t",
         "grid",
     }
-    if refinement != "none" and not structured:
-        pre_refinement = calibration
-        calibration, refinement_diagnostics = refine_calibration(
-            calibration,
-            measurements,
-            speed_of_sound=speed_of_sound,
-            mode=refinement,
-            max_nfev=refinement_max_nfev,
-            improvement_tolerance=refinement_improvement_tolerance,
-        )
-
     if structured and array_configuration is not None:
         from .stratified.structured import apply_array_configuration
 
@@ -328,8 +351,21 @@ def calibrate_audio(
             array_configuration,
             speed_of_sound=speed_of_sound,
             mode="huber" if refinement == "huber" else "wls",
+            source_half_space_sign=1 if source_region else None,
             max_nfev=refinement_max_nfev,
         )
+    if refinement == "timing" or (refinement != "none" and not structured):
+        pre_refinement = calibration
+        calibration, refinement_diagnostics = refine_calibration(
+            calibration,
+            measurements,
+            speed_of_sound=speed_of_sound,
+            mode=refinement,
+            configuration=array_configuration if structured else None,
+            max_nfev=refinement_max_nfev,
+            improvement_tolerance=refinement_improvement_tolerance,
+        )
+
     if source_region == "same_side":
         from .stratified.solver import _apply_source_half_space_prior
 
@@ -379,6 +415,7 @@ def calibrate_audio(
         calibration=calibration,
         measurements=measurements,
         detection=detection,
+        recording_detection=recording_detection,
         speed_of_sound_mps=float(speed_of_sound),
         model=model,
         temporal_tracking_enabled=bool(use_temporal_tracking),

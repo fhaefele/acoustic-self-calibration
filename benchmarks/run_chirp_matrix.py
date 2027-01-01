@@ -28,7 +28,11 @@ from acoustic_self_calibration.chirps import chirp_train, make_chirp_scene
 from acoustic_self_calibration.measurements import reference_star_from_arrivals
 from acoustic_self_calibration.pipeline import calibrate_audio
 from acoustic_self_calibration.simulation import render_moving_source
-from acoustic_self_calibration.stratified.solver import calibrate_planar_tdoa, calibrate_tdoa
+from acoustic_self_calibration.stratified.solver import (
+    PlanarCalibrationResult,
+    calibrate_planar_tdoa,
+    calibrate_tdoa,
+)
 from acoustic_self_calibration.stratified.structured import apply_array_configuration
 from acoustic_self_calibration.wav import calibrate_wav
 
@@ -248,7 +252,11 @@ def run_case(case):
                 )
                 if config.name in {"cross", "t", "grid"}:
                     calibration = apply_array_configuration(
-                        calibration, measurements, config, speed_of_sound=343.0
+                        calibration,
+                        measurements,
+                        config,
+                        speed_of_sound=343.0,
+                        source_half_space_sign=1,
                     )
             times = scene.event_times_s
         else:
@@ -305,6 +313,18 @@ def run_case(case):
                 else None
             )
         row.update(scene_metrics(calibration, scene, times))
+        if calibration.diagnostics.full_array_seed is not None:
+            assert (
+                isinstance(calibration, PlanarCalibrationResult)
+                and calibration.validation is not None
+            )
+            row["full_array_seed"] = calibration.diagnostics.full_array_seed
+            row["full_array_source_rms_std_m"] = calibration.diagnostics.full_array_source_rms_std_m
+            row["validation_event_ids"] = calibration.diagnostics.validation_event_ids
+            row["validation_pairs"] = calibration.diagnostics.validation_pairs
+            row["validation_rms_s"] = calibration.validation.rms_s
+            row["planar_fit_p_value"] = calibration.diagnostics.planar_fit_p_value
+            row["planar_relative_std"] = calibration.diagnostics.planar_relative_std
         row["status"] = calibration.status
         row["tdoa_rms_s"] = calibration.tdoa_rms_s
         row["rejection_reasons"] = list(calibration.diagnostics.rejection_reasons)

@@ -3,8 +3,12 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from acoustic_self_calibration.geometry import canonicalize_scene_conditioned
-from acoustic_self_calibration.measurements import EventTDOAMeasurements
+from acoustic_self_calibration.array_configuration import ArrayConfiguration
+from acoustic_self_calibration.geometry import canonicalize_scene_conditioned, rigid_align
+from acoustic_self_calibration.measurements import (
+    EventTDOAMeasurements,
+    reference_star_from_arrivals,
+)
 from acoustic_self_calibration.simulation import (
     exact_reference_tdoas,
     make_random_3d_pulse_scene,
@@ -348,3 +352,209 @@ def test_tied_geometry_search_checks_beyond_ineligible_or_duplicate_runner(
         [(1.01e-5, first_support, microphones.copy()), (1.06e-5, 3, 2 * microphones)],
         score_tolerance=0.05,
     )
+
+
+def _timing_scene(layout="spatial", *, shifted=True, reference=0):
+    rng = np.random.default_rng(952)
+    ids = (19, 53, 12, 71, 2, 31, 32, 90, 8)
+    mics = rng.uniform(-1, 1, (len(ids), 3))
+    sources = rng.uniform(-2, 2, (36, 3))
+    config = None
+    if layout != "spatial":
+        mics[:, 2] = 0
+        sources[:, 2] = abs(sources[:, 2]) + 0.3
+        if layout == "grid":
+            slots = tuple((mic, i // 3, i % 3) for i, mic in enumerate(ids))
+            config = ArrayConfiguration(
+                "grid",
+                provenance="test",
+                grid_slots=slots,
+                equal_row_spacing=True,
+                equal_column_spacing=True,
+            )
+            mics = np.array([[(col - 1) * 0.7, (row - 1) * 0.5, 0] for _, row, col in slots])
+    shifts = np.arange(-4, 5) * 1e-6 * shifted
+    arrivals = np.linalg.norm(sources[:, None] - mics, axis=2) / 343.0 + shifts
+    data = reference_star_from_arrivals(
+        arrivals,
+        rng.uniform(1e-6, 3e-6, arrivals.shape),
+        receiver_event_times_s=np.arange(len(sources)),
+        microphone_ids=ids,
+        reference_microphone=ids[reference],
+    )
+    if layout == "spatial":
+        scene = StratifiedCalibrationResult(
+            status="solved",
+            event_ids=data.event_ids,
+            microphone_ids=ids,
+            microphone_positions_m=mics,
+            tdoa_rms_s=None,
+            diagnostics=_diagnostics(),
+            source_positions_m=sources,
+            selected_class=None,
+            classes=(),
+        )
+    else:
+        scene = PlanarCalibrationResult(
+            status="solved",
+            event_ids=data.event_ids,
+            microphone_ids=ids,
+            microphone_positions_m=mics,
+            tdoa_rms_s=None,
+            diagnostics=_diagnostics(),
+            source_representative_positions_m=sources,
+            source_projected_positions_m=sources[:, :2],
+            source_unsigned_heights_m=sources[:, 2],
+            source_height_sign_known=None,
+            validation=None,
+        )
+    return scene, data, config, shifts
+
+
+@pytest.mark.parametrize("layout", ["spatial", "planar", "grid"])
+def test_timing_improves_unseen_arrival_predictions_independent_of_reference(layout):
+    estimates = []
+    for reference in (0, 5):
+        scene, data, config, shifts = _timing_scene(layout, reference=reference)
+        fitted, info = refine_calibration(
+            scene, data, speed_of_sound=343.0, mode="timing", configuration=config
+        )
+        assert info.accepted and info.arrival_offsets_s is not None
+        assert info.corrected_tdoa_rms_s is not None and info.corrected_tdoa_rms_s < 1e-6
+        # A linear offset ramp can be partially absorbed by source motion.
+        # Evaluate the combined prediction on new sources in the true frame.
+        assert fitted.microphone_positions_m is not None
+        original = scene.microphone_positions_m
+        aligned, _, _ = rigid_align(fitted.microphone_positions_m, original)
+        held = np.random.default_rng(625).uniform(-2, 2, (100, 3))
+        if layout != "spatial":
+            held[:, 2] = np.abs(held[:, 2]) + 0.3
+        ranges = np.linalg.norm(held[:, None] - aligned, axis=2)
+        truth = np.linalg.norm(held[:, None] - original, axis=2) / 343.0 + shifts
+        error = ranges / 343.0 + info.arrival_offsets_s - truth
+        error -= error.mean(axis=1, keepdims=True)
+        assert np.sqrt(np.mean(error**2)) < np.std(shifts)
+        assert np.linalg.norm(info.arrival_offsets_s - shifts) < np.linalg.norm(shifts)
+        if layout == "grid":
+            rows = fitted.microphone_positions_m.reshape(3, 3, 3)
+            for axis in (0, 1):
+                np.testing.assert_allclose(np.diff(rows, n=2, axis=axis), 0, atol=1e-12)
+            assert abs((rows[1, 0] - rows[0, 0]) @ (rows[0, 1] - rows[0, 0])) < 1e-12
+        estimates.append(
+            (fitted.microphone_positions_m, info.arrival_offsets_s, info.final_objective)
+        )
+    for a, b in zip(*estimates, strict=True):
+        np.testing.assert_allclose(a, b, atol=1e-12)
+
+
+def test_timing_profile_matches_explicit_regularized_fit():
+    from acoustic_self_calibration.stratified.timing import ArrivalTiming
+
+    _, data, _, _ = _timing_scene()
+    model = ArrivalTiming.from_measurements(data, np.ones(len(data.event_ids), dtype=bool))
+    rng = np.random.default_rng(104)
+    residual = rng.normal(size=data.tdoa_s.size)
+    design = np.tile(model.contrasts, (model.event_count, 1))
+    b = np.linalg.lstsq(
+        np.vstack([design, np.eye(design.shape[1])]),
+        np.r_[-residual, np.zeros(design.shape[1])],
+        rcond=None,
+    )[0]
+    np.testing.assert_allclose(model.offsets_s(residual), b * model.sigma_s, atol=1e-15)
+    assert np.linalg.norm(model.profile(residual)) ** 2 == pytest.approx(
+        np.linalg.norm(residual + design @ b) ** 2 + b @ b
+    )
+    jacobian = rng.normal(size=(len(residual), 17))
+    direction = rng.normal(size=17)
+    np.testing.assert_allclose(
+        model.profile(jacobian) @ direction, model.profile(jacobian @ direction), atol=1e-12
+    )
+
+
+def test_timing_rolls_back_without_evidence_or_convergence():
+    exact, clean, _, _ = _timing_scene(shifted=False)
+    scene, data, _, _ = _timing_scene()
+    for initial, observations, budget, reason in [
+        (exact, clean, 200, "insufficient_improvement"),
+        (scene, data, 1, "timing_fit_did_not_converge"),
+        (
+            scene,
+            replace(data, measurement_origin="independent_pairs"),
+            200,
+            "requires_derived_arrivals",
+        ),
+        (replace(scene, status="ambiguous"), data, 200, "calibration_status_not_solved"),
+        (
+            replace(scene, microphone_ids=scene.microphone_ids[::-1]),
+            data,
+            200,
+            "measurement_ids_mismatch",
+        ),
+    ]:
+        result, info = refine_calibration(
+            initial, observations, speed_of_sound=343.0, mode="timing", max_nfev=budget
+        )
+        assert result is initial and not info.accepted and info.reason == reason
+        assert info.arrival_offsets_s is None and info.corrected_tdoa_rms_s is None
+
+
+def test_timing_keeps_declared_angle_with_distinct_ray_origins():
+    scene, data, _, _ = _timing_scene("grid")
+    ids = scene.microphone_ids
+    anchors = [0, 1, 2, 5]
+    constraint = PlanarAngleConstraint(
+        center_receiver=ids[0],
+        arm_a_receiver=ids[1],
+        arm_b_center_receiver=ids[2],
+        arm_b_receiver=ids[5],
+        angle_rad=np.pi / 2,
+        provenance="declared orthogonal baselines",
+    )
+    result, info = refine_calibration(
+        replace(scene, angle_constraint=constraint), data, mode="timing", speed_of_sound=343.0
+    )
+    assert info.accepted and result.microphone_positions_m is not None
+    np.testing.assert_allclose(
+        result.microphone_positions_m[anchors], scene.microphone_positions_m[anchors], atol=1e-12
+    )
+
+
+def test_timing_does_not_fill_missing_arrivals():
+    scene, data, _, _ = _timing_scene()
+    valid = data.valid.copy()
+    valid[0, 1] = False
+    partial = replace(
+        data,
+        valid=valid,
+        tdoa_s=np.where(valid, data.tdoa_s, np.nan),
+        sigma_s=np.where(valid, data.sigma_s, np.nan),
+        confidence=np.where(valid, data.confidence, np.nan),
+    )
+    result, info = refine_calibration(scene, partial, mode="timing", speed_of_sound=343.0)
+    assert result is scene and not info.attempted and info.reason == "incomplete_arrivals"
+
+
+def test_expanded_planar_wls_accepts_lower_chi_square_despite_higher_raw_rms():
+    from acoustic_self_calibration.chirps import make_chirp_scene
+    from acoustic_self_calibration.stratified.solver import calibrate_planar_tdoa
+
+    scene = make_chirp_scene(16, event_count=40, seed=12)
+    arrivals = (
+        np.linalg.norm(
+            scene.source_positions_at_events_m[:, None] - scene.microphone_positions_m, axis=2
+        )
+        / 343.0
+    )
+    arrivals += np.random.default_rng(1725).normal(scale=2e-6, size=arrivals.shape)
+    data = reference_star_from_arrivals(
+        arrivals - arrivals[:, :1],
+        np.full_like(arrivals, 2e-6),
+        receiver_event_times_s=scene.event_times_s,
+        reference_microphone=0,
+    )
+    result = calibrate_planar_tdoa(data, source_half_space_sign=1)
+    assert result.status == "solved"
+    assert result.diagnostics.planar_fit_p_value is not None
+    assert result.diagnostics.planar_fit_p_value > 0.001
+    assert result.source_representative_positions_m is not None
+    assert np.isfinite(result.source_representative_positions_m).all()

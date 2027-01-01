@@ -21,6 +21,7 @@ from .hypotheses import (
     MeasurementSplit,
     cluster_equivalent_hypotheses,
 )
+from .identifiability import GeometryNoiseSensitivity
 from .metric_upgrade import upgrade_metric_3d_overdetermined
 from .model_selection import (
     ModelComparisonResult,
@@ -77,6 +78,10 @@ class StratifiedCalibrationDiagnostics:
     spatial_observable_rank: int | None = None
     spatial_parameter_count: int | None = None
     spatial_relative_std_limit: float | None = None
+    full_array_seed: str | None = None
+    full_array_source_rms_std_m: float | None = None
+    validation_event_ids: tuple[int, ...] = ()
+    validation_pairs: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -155,6 +160,12 @@ def _assess_planar_noise_sensitivity(
         measurements,
         speed_of_sound=speed_of_sound,
     )
+    return _with_planar_sensitivity(result, sensitivity)
+
+
+def _with_planar_sensitivity(
+    result: PlanarCalibrationResult, sensitivity: GeometryNoiseSensitivity
+) -> PlanarCalibrationResult:
     noise_sensitive = sensitivity.relative_weakest_std > 0.05
     poor_fit = sensitivity.fit_p_value is not None and sensitivity.fit_p_value < 0.001
     weak = noise_sensitive or poor_fit
@@ -537,7 +548,7 @@ def _reference_star_arrivals_m(
 def _split_events(event_count: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
     if event_count < 12:
         raise ValueError("at least 12 events are required for the Milestone C solver")
-    validation_count = 8 if event_count < 32 else 16
+    validation_count = min(8, event_count - 6) if event_count < 32 else 16
     validation = tuple(
         sorted(
             set(
@@ -2017,6 +2028,7 @@ def calibrate_tdoa_8mic(
             status="insufficient_data" if attempted == 0 else "failed",
             microphone_positions_m=None,
             source_positions_m=None,
+            microphone_ids=measurements.microphone_ids,
             event_ids=measurements.event_ids,
             tdoa_rms_s=None,
             selected_class=None,
@@ -2146,6 +2158,7 @@ def calibrate_tdoa_8mic(
                         status="solved",
                         microphone_positions_m=np.asarray(representative.microphone_positions_m),
                         source_positions_m=np.asarray(representative.source_positions_m),
+                        microphone_ids=measurements.microphone_ids,
                         event_ids=measurements.event_ids,
                         tdoa_rms_s=representative.full_tdoa_rms_s,
                         selected_class=hypothesis_class,
@@ -2160,6 +2173,7 @@ def calibrate_tdoa_8mic(
                     status="solved",
                     microphone_positions_m=np.asarray(representative.microphone_positions_m),
                     source_positions_m=candidate_sources,
+                    microphone_ids=measurements.microphone_ids,
                     event_ids=measurements.event_ids,
                     tdoa_rms_s=representative.full_tdoa_rms_s,
                     selected_class=hypothesis_class,
@@ -2243,6 +2257,7 @@ def calibrate_tdoa_8mic(
                     status="solved",
                     microphone_positions_m=np.asarray(rescue.microphone_positions_m),
                     source_positions_m=np.asarray(rescue.source_positions_m),
+                    microphone_ids=measurements.microphone_ids,
                     event_ids=measurements.event_ids,
                     tdoa_rms_s=rescue.full_tdoa_rms_s,
                     selected_class=rescue_class,
@@ -2297,6 +2312,7 @@ def calibrate_tdoa_8mic(
                 status=polished_status,
                 microphone_positions_m=np.asarray(selected_polished.microphone_positions_m),
                 source_positions_m=np.asarray(selected_polished.source_positions_m),
+                microphone_ids=measurements.microphone_ids,
                 event_ids=measurements.event_ids,
                 tdoa_rms_s=selected_polished.tdoa_rms_s,
                 selected_class=selected_polished_class,
@@ -2373,6 +2389,7 @@ def calibrate_tdoa_8mic(
         status=status,
         microphone_positions_m=microphones,
         source_positions_m=sources,
+        microphone_ids=measurements.microphone_ids,
         event_ids=measurements.event_ids,
         tdoa_rms_s=representative.full_tdoa_rms_s,
         selected_class=selected,
@@ -3690,6 +3707,16 @@ def calibrate_planar_tdoa(
             microphone_ids=original_microphone_ids,
             angle_constraint=original_angle_constraint,
         )
+        if original_angle_constraint is None and restored.status == "failed":
+            from .planar_recovery import recover_planar
+
+            return recover_planar(
+                restored,
+                input_measurements,
+                None,
+                speed_of_sound,
+                source_half_space_sign=source_half_space_sign,
+            )
         return _apply_source_half_space_prior(restored, source_half_space_sign)
     if (
         core.source_projected_positions_m is None
@@ -3893,7 +3920,7 @@ def calibrate_planar_tdoa(
     # positions. Joint Huber-then-WLS polish before the sensitivity gate so
     # completion residuals do not inflate chi-square into a false weak verdict.
     if result.status == "solved" and microphone_count > 8:
-        from .refinement import polish_huber_then_wls
+        from .refinement import _MeasurementObjective, polish_huber_then_wls
 
         polished_planar, polish_diagnostics = polish_huber_then_wls(
             result,
@@ -3908,9 +3935,28 @@ def calibrate_planar_tdoa(
             and polished_planar.source_unsigned_heights_m is not None
             and polished_planar.source_representative_positions_m is not None
             and polished_planar.tdoa_rms_s is not None
-            and (result.tdoa_rms_s is None or polished_planar.tdoa_rms_s <= result.tdoa_rms_s)
         ):
-            result = polished_planar
+            # Correlated star errors can decrease chi-square while increasing
+            # raw pair RMS. Compare WLS against the original expanded scene
+            # in the same coordinates used by the uncertainty gate.
+            keep = result.tdoa_rms_s is None or polished_planar.tdoa_rms_s <= result.tdoa_rms_s
+            if polish_diagnostics.mode == "wls" and original_angle_constraint is None:
+                assert result.microphone_positions_m is not None
+                assert result.source_representative_positions_m is not None
+                supported = np.isfinite(result.source_representative_positions_m).all(axis=1)
+                objective = _MeasurementObjective(
+                    input_measurements, speed_of_sound, event_mask=supported
+                )
+                before = objective.residual(
+                    result.microphone_positions_m, result.source_representative_positions_m
+                )
+                after = objective.residual(
+                    polished_planar.microphone_positions_m,
+                    polished_planar.source_representative_positions_m,
+                )
+                keep = np.linalg.norm(after) < np.linalg.norm(before)
+            if keep:
+                result = polished_planar
     return _assess_planar_noise_sensitivity(
         _apply_source_half_space_prior(result, source_half_space_sign),
         input_measurements,
